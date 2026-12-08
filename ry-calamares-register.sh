@@ -1,76 +1,67 @@
 #!/bin/sh
-# ry-calamares-register.sh — insert shellprocess@ry-install into Calamares
-# Runs in the LIVE session, from calamares-online.sh, after that script has
-# copied /usr/share/calamares/settings_<mode>.conf to /etc/calamares/settings.conf
-# and before it execs calamares. Never fails the launcher: every branch reports
-# and exits 0.
-# v7.302.0 — 2026-11-22
+# Register the GTR9 Pro module after the CachyOS launcher writes its settings.
+# v7.309.0
+set -eu
 
-STAGE="/usr/local/share/ry-install"
-SRC="$STAGE/shellprocess-ry-install.conf"
-SETTINGS="/etc/calamares/settings.conf"
-MODDIR="/etc/calamares/modules"
+stage=/usr/local/share/ry-install
+settings=/etc/calamares/settings.conf
+modules=/etc/calamares/modules
+name=shellprocess-ry-install.conf
+fail() { printf 'ry-install: %s\n' "$*" >&2; exit 1; }
 
-say() { echo "ry-install: $*"; }
-err() { echo "ry-install: $*" >&2; }
+[ -r "$stage/$name" ] || fail "missing module configuration $stage/$name"
+[ -f "$settings" ] && [ ! -L "$settings" ] || fail "missing or linked $settings"
+install -d -m 0755 -- "$modules"
+tmp=$(mktemp -- "${settings}.ry.XXXXXXXX")
+trap 'rm -f -- "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
 
-[ -r "$SRC" ] || { err "$SRC missing — module not registered"; exit 0; }
-[ -f "$SETTINGS" ] || { err "$SETTINGS missing — register by hand"; exit 0; }
-
-mkdir -p "$MODDIR" 2>/dev/null
-if cp -- "$SRC" "$MODDIR/shellprocess-ry-install.conf"; then
-    say "installed $MODDIR/shellprocess-ry-install.conf"
-else
-    err "could not install the module config"
-    exit 0
-fi
-
-if grep -q 'shellprocess@ry-install' "$SETTINGS"; then
-    say "already registered in $SETTINGS"
-    exit 0
-fi
-
-# A custom instance needs BOTH an instances: entry naming its config file and a
-# sequence entry. The sequence entry goes immediately before `- umount`, the one
-# anchor present in every CachyOS settings variant and the last exec step: that
-# puts the profile after bootloader, services-systemd, the /etc/skel copy and
-# every other shellprocess module, so nothing downstream can undo it.
-TMP=$(mktemp) || { err "mktemp failed — register by hand"; exit 0; }
+# Keep unrelated settings, comments and existing instances byte-for-byte. Only
+# accept the block-style CachyOS layout and a single umount in the exec phase.
 awk '
-BEGIN { ins = 0; seq = 0 }
-/^instances:[ \t]*$/ && !ins {
-    print
-    print ""
-    print "- id:       ry-install"
-    print "  module:   shellprocess"
-    print "  config:   shellprocess-ry-install.conf"
-    ins = 1
-    next
+{
+    original[NR] = $0
+    line = $0; sub(/[[:space:]]*#.*/, "", line); sub(/[[:space:]]+$/, "", line)
+    if (line ~ /^[[:alnum:]_-]+:/) group = ""
+    if (line == "instances:") { group = "instances"; ins = NR; ins_count++ }
+    if (line == "sequence:") { group = "sequence"; seq_count++ }
+    if (group == "sequence" && line ~ /^-[[:space:]]+[[:alnum:]_-]+:$/)
+        exec_phase = (line ~ /^-[[:space:]]+exec:$/)
+    if (line ~ /^[[:space:]]*-[[:space:]]+id:[[:space:]]+ry-install$/) {
+        if (group != "instances") invalid = 1
+        id = NR; id_count++
+    }
+    if (line ~ /^[[:space:]]*-[[:space:]]+shellprocess@ry-install$/) {
+        if (group != "sequence" || !exec_phase) invalid = 1
+        step = NR; step_count++
+    }
+    if (group == "sequence" && exec_phase && line ~ /^[[:space:]]+-[[:space:]]+umount$/) {
+        unmount = NR; unmount_count++
+        indent = line; sub(/-.*/, "", indent)
+        if (step && previous != step) invalid = 1
+    }
+    clean[NR] = line
+    if (line != "") previous = NR
 }
-match($0, /^[ \t]*-[ \t]+umount[ \t]*$/) && !seq {
-    indent = $0
-    sub(/-[ \t]+umount[ \t]*$/, "", indent)
-    print indent "- shellprocess@ry-install"
-    print
-    seq = 1
-    next
-}
-{ print }
-END { exit (ins && seq) ? 0 : 1 }
-' "$SETTINGS" > "$TMP"
-rc=$?
-
-if [ "$rc" -ne 0 ] || [ ! -s "$TMP" ]; then
-    rm -f "$TMP"
-    err "could not patch $SETTINGS (no instances: key or no '- umount' step) — register by hand"
-    exit 0
+END {
+    if (ins_count != 1 || seq_count != 1 || unmount_count != 1 || id_count > 1 || step_count > 1 || invalid) exit 1
+    if (id && (clean[id+1] !~ /^[[:space:]]+module:[[:space:]]+shellprocess$/ ||
+               clean[id+2] !~ /^[[:space:]]+config:[[:space:]]+shellprocess-ry-install\.conf$/)) exit 1
+    if (step && step >= unmount) exit 1
+    for (i=1; i<=NR; i++) {
+        if (i == unmount && !step) print indent "- shellprocess@ry-install"
+        print original[i]
+        if (i == ins && !id) {
+            print "- id:       ry-install"
+            print "  module:   shellprocess"
+            print "  config:   shellprocess-ry-install.conf"
+        }
+    }
+}' "$settings" > "$tmp" || fail "ambiguous or incompatible Calamares settings in $settings"
+install -m 0644 -- "$stage/$name" "$modules/$name"
+if ! cmp -s -- "$tmp" "$settings"; then
+    chmod --reference="$settings" -- "$tmp"
+    chown --reference="$settings" -- "$tmp"
+    mv -fT -- "$tmp" "$settings"
 fi
-
-if cp -- "$TMP" "$SETTINGS"; then
-    say "registered shellprocess@ry-install in $SETTINGS"
-    grep -n 'ry-install' "$SETTINGS"
-else
-    err "could not write $SETTINGS — register by hand"
-fi
-rm -f "$TMP"
-exit 0
+printf 'ry-install: registered shellprocess@ry-install immediately before umount\n'

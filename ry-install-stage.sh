@@ -1,116 +1,195 @@
 #!/bin/sh
-# ry-install-stage.sh — copy the ry-install payload into the Calamares target,
-# run the post-install hook inside it, then place the user configs in the new
-# account's home.
-# Runs as root in the LIVE system (shellprocess, dontChroot: true).
-# v7.302.0 — 2026-11-22
+# Calamares live-side stage for the GTR9 Pro profile, v7.309.0.
 set -eu
+export LC_ALL=C
+stage=/usr/local/share/ry-install
+target_user=${2:-}
+logfile=
+log() {
+    printf '[ry-install-stage] %s\n' "$*"
+    if [ -n "$logfile" ]; then printf '[ry-install-stage] %s\n' "$*" >> "$logfile"; fi
+}
+die() { log "ERROR: $*" >&2; exit 1; }
+[ "$(id -u)" = 0 ] || die "the stage requires the live installer root account"
+[ "$#" = 2 ] && [ -n "$target_user" ] || die "Calamares must provide the mounted target root and username"
+case "$1" in /*) ;; *) die "target root must be absolute";; esac
+root=$(realpath -e -- "$1") || die "cannot resolve the target root"
+[ ! "$root" -ef / ] || die "refusing to use the live root as the target"
+mountpoint -q -- "$root" || die "the target must be a mounted filesystem"
 
-ROOT="${1:-}"
-TARGET_USER="${2:-}"
-STAGE="/usr/local/share/ry-install"
-DST_STAGE=""
-LOGFILE=""
+# Compare against a normalized, symlink-resolved spelling even when the last
+# component has not been created. Reject aliases before writing outside chroot.
+plain_path() { [ "$(realpath -m -- "$1")" = "$1" ] || die "linked or noncanonical target path: $1"; }
+plain_path "$root/boot"
+[ "$(findmnt -no FSTYPE --mountpoint "$root/boot")" = vfat ] || die "mount the target EFI system partition directly at /boot"
+esp=$(findmnt -no SOURCE --mountpoint "$root/boot")
+esp_type=$(lsblk -dno PARTTYPE -- "$esp" | tr '[:upper:]' '[:lower:]')
+case "$esp_type" in c12a7328-f81f-11d2-ba4b-00a0c93ec93b|0xef|ef) ;; *) die "$esp at /boot is not an EFI system partition";; esac
 
-say()  { if [ -n "$LOGFILE" ]; then echo "$1" | tee -a "$LOGFILE"; else echo "$1"; fi; }
-log()  { say "[ry-install-stage] $*"; }
-warn() { say "[ry-install-stage] WARN: $*" >&2; }
-die()  { say "[ry-install-stage] CRITICAL: $*" >&2; exit 1; }
+root_fs=$(findmnt -no FSTYPE --mountpoint "$root")
+root_src=$(findmnt -no SOURCE --mountpoint "$root")
+root_dev=${root_src%%\[*}
+[ -b "$root_dev" ] || die "the target root must resolve to a local block device"
+root_types=$(lsblk -snro TYPE -- "$root_dev") || die "cannot identify root storage: $root_dev"
+if printf '%s\n' "$root_types" | grep -Eq '^(crypt|dm|lvm|md|raid.*|mpath)$'; then
+    die "the pinned initramfs profile cannot unlock or assemble this root storage: $root_types"
+fi
+[ "$root_fs" != zfs ] || die "the pinned initramfs profile lacks a ZFS root hook"
+if [ "$root_fs" = btrfs ]; then
+    # The pinned command line carries no rootflags=subvol=. Only the default
+    # subvolume can be located by its filesystem UUID alone.
+    default_id=$(btrfs subvolume get-default "$root" | awk '$1=="ID" {print $2}')
+    mounted_id=$(btrfs inspect-internal rootid "$root")
+    [ -n "$default_id" ] && [ "$default_id" = "$mounted_id" ] || die "the installed Btrfs root must be its default subvolume"
+fi
+root_uuid=$(findmnt -no UUID --mountpoint "$root") || root_uuid=
+if [ -z "$root_uuid" ]; then
+    root_uuid=$(blkid -s UUID -o value -- "$root_dev") || root_uuid=
+fi
+# The chroot separately compares this observed UUID against its fstab.
+case "$root_uuid" in *[!0-9a-fA-F-]*|'') die "missing or invalid filesystem UUID on $root_dev";; esac
+printf '%s\n' "$root_uuid" | grep -Eq '^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$' \
+    || die "malformed filesystem UUID on $root_dev"
 
-[ -n "$ROOT" ] || die "no target root passed (Calamares ROOT unset)"
-[ "$ROOT" != "/" ] || die "refusing to run against / as the target root"
-[ -d "$ROOT" ] || die "target root is not a directory: $ROOT"
-[ -d "$STAGE/system" ] || die "$STAGE/system missing — setup.fish did not stage the profile"
-[ -r "$STAGE/profile.env" ] || die "$STAGE/profile.env missing — setup.fish did not stage the profile"
-
-# One log for the whole hook: ry-install-post.sh appends to the same file from
-# inside the chroot, so a post-mortem needs only this one path on the target.
-install -d -m 0755 "$ROOT/var/log"
-LOGFILE="$ROOT/var/log/ry-install-post.log"
-log "target root: $ROOT"
-
-# 1. Payload across. The airootfs overlay is part of the live squashfs only; an
-# online install builds the target with pacstrap, so nothing here arrives on the
-# target by itself.
-DST_STAGE="$ROOT$STAGE"
-install -d -m 0755 -- "$(dirname "$DST_STAGE")"
-rm -rf --preserve-root -- "$DST_STAGE"
-cp -a -- "$STAGE" "$(dirname "$DST_STAGE")/"
-log "payload copied to $DST_STAGE"
-
-for s in ry-install-post.sh ry-install.fish ry-verify.fish; do
-    if [ -f "$STAGE/$s" ]; then
-        install -D -m 0755 -- "$STAGE/$s" "$ROOT/usr/local/bin/$s"
-        log "installed /usr/local/bin/$s"
-    else
-        warn "$STAGE/$s missing — not installed"
+[ -d "$stage/system" ] && [ -d "$stage/user" ] || die "the live ISO lacks a complete GTR9 Pro payload"
+tmp=$(mktemp -d)
+incoming=
+old=
+cleanup() {
+    rm -rf -- "$tmp"
+    [ -z "$incoming" ] || rm -rf -- "$incoming"
+    if [ -n "$old" ] && [ -d "$old/previous" ] && [ ! -e "$root$stage" ]; then
+        mv -T -- "$old/previous" "$root$stage" || return 1
     fi
+    [ -z "$old" ] || rm -rf -- "$old"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+verify_payload() (
+    cd -- "$1" || exit 1
+    [ -f payload.sha256 ] || exit 1
+    # Reject omitted files and links in addition to incorrect checksums.
+    find . ! -type d ! -type f -print > "$tmp/special" || exit 1
+    [ ! -s "$tmp/special" ] || exit 1
+    find . -type f ! -path ./payload.sha256 -printf '%P\n' > "$tmp/files" || exit 1
+    sort -o "$tmp/files" "$tmp/files" || exit 1
+    awk '{
+        digest=substr($0,1,64); name=substr($0,67); sub(/^\.\//,"",name)
+        if(length(digest)!=64 || digest !~ /^[a-f0-9]+$/ || substr($0,65,2) !~ /^ [ *]$/ ||
+           name !~ /^[[:alnum:]_.+\/-]+$/ || name ~ /(^|\/)(\.|\.\.)(\/|$)|^\/|\/\//) exit 1
+        print name
+    }' payload.sha256 > "$tmp/declared" || exit 1
+    sort -o "$tmp/declared" "$tmp/declared" || exit 1
+    cmp -s "$tmp/files" "$tmp/declared" && sha256sum --strict --check --status -- payload.sha256
+)
+verify_payload "$stage" || die "live payload checksum or inventory mismatch"
+for name in profile.env system.paths user.paths ry-install-post.sh ry-install.fish ry-verify.fish; do
+    [ -s "$stage/$name" ] || die "missing payload file $name"
+done
+count=$(sed -n "s/^RY_USER_COUNT='\([0-9][0-9]*\)'$/\1/p" "$stage/profile.env")
+awk -v n="$count" '
+    $0 !~ /^\.config\/[[:alnum:]_.+\/-]+$/ || $0 ~ /(^|\/)(\.|\.\.)(\/|$)|\/\/|\/$/ || seen[$0]++ {exit 1}
+    END {if (n !~ /^[1-9][0-9]*$/ || NR != n) exit 1}
+' "$stage/user.paths" || die "invalid user.paths or RY_USER_COUNT"
+(cd "$stage/user" && find . -type f -printf '%P\n') > "$tmp/users"
+sort -o "$tmp/users" "$tmp/users"
+sort "$stage/user.paths" > "$tmp/expected-users"
+cmp -s "$tmp/users" "$tmp/expected-users" || die "user payload differs from user.paths"
+
+plain_path "$root/etc/passwd"
+identity=$(awk -F: -v u="$target_user" '$1==u {n++; if ($3 !~ /^[0-9]+$/ || $3+0==0 || $4 !~ /^[0-9]+$/ || $6 !~ /^\//) bad=1; print $3 ":" $4 ":" $6} END{if(n!=1||bad) exit 1}' "$root/etc/passwd") || die "invalid target account: $target_user"
+uid=${identity%%:*}; rest=${identity#*:}; gid=${rest%%:*}; home=${rest#*:}
+plain_path "$root$home"
+[ "$home" != / ] && [ -d "$root$home" ] && [ "$(stat -c %u -- "$root$home")" = "$uid" ] || die "unsafe or missing target home for $target_user"
+while IFS= read -r rel || [ -n "$rel" ]; do
+    plain_path "$root$home/$rel"
+done < "$stage/user.paths"
+for path in "$root/var/log" "$root/var/log/ry-install-post.log" "$root$stage" "$root/usr/local/bin"; do plain_path "$path"; done
+install -d -m 0755 -- "$root/var/log"
+logfile=$root/var/log/ry-install-post.log
+if [ -e "$logfile" ]; then
+    [ -f "$logfile" ] && [ "$(stat -c '%u:%h' -- "$logfile")" = 0:1 ] || { logfile=; die "unsafe existing stage log"; }
+fi
+log "Target $root; user $target_user; root device $root_dev; EFI system partition $esp"
+
+# Verify the replacement before moving an existing payload out of the way.
+parent=$(dirname -- "$root$stage")
+install -d -m 0755 -- "$parent" "$root/usr/local/bin"
+incoming=$(mktemp -d -- "$parent/.ry-install.stage.XXXXXXXX")
+cp -a -- "$stage/." "$incoming/"
+verify_payload "$incoming" || die "copied payload checksum or inventory mismatch"
+if [ -e "$root$stage" ]; then
+    [ -d "$root$stage" ] || die "$root$stage is not a directory"
+    old=$(mktemp -d -- "$parent/.ry-install.previous.XXXXXXXX")
+    mv -T -- "$root$stage" "$old/previous"
+fi
+mv -T -- "$incoming" "$root$stage"
+incoming=
+for name in ry-install-post.sh ry-install.fish ry-verify.fish; do
+    plain_path "$root/usr/local/bin/$name"
+    install -m 0755 -- "$root$stage/$name" "$root/usr/local/bin/$name"
 done
 
-# 2. Resolve the target root UUID here, outside the chroot. `findmnt -no UUID /`
-# inside a chroot reads the live system's mountinfo and answers for the ISO
-# rather than for the target.
-ROOT_UUID=$(findmnt -no UUID -- "$ROOT" 2>/dev/null) || ROOT_UUID=""
-if [ -n "$ROOT_UUID" ]; then
-    printf "RY_ROOT_UUID='%s'\n" "$ROOT_UUID" >> "$DST_STAGE/profile.env"
-    log "root UUID: $ROOT_UUID"
-else
-    warn "could not resolve the target root UUID — the hook falls back to fstab"
-fi
-
-# 3. The profile itself, inside the target.
-log "running /usr/local/bin/ry-install-post.sh in the chroot..."
-chroot "$ROOT" /usr/local/bin/ry-install-post.sh
-
-# 4. User configs. The account exists by now (the users module and the stock
-# shellprocess /etc/skel copy both run earlier in the sequence), so these are
-# written straight into the home directory at the 0600 ry-verify expects.
-if [ -z "$TARGET_USER" ]; then
-    warn "no username passed (Calamares USER unset) — user configs not placed"
-elif [ ! -d "$STAGE/user" ]; then
-    warn "$STAGE/user missing — no user configs to place"
-else
-    HOME_DIR=$(awk -F: -v u="$TARGET_USER" '$1 == u { print $6; exit }' "$ROOT/etc/passwd" 2>/dev/null) || HOME_DIR=""
-    OWNER=$(awk -F: -v u="$TARGET_USER" '$1 == u { print $3 ":" $4; exit }' "$ROOT/etc/passwd" 2>/dev/null) || OWNER=""
-    if [ -z "$HOME_DIR" ] || [ -z "$OWNER" ]; then
-        warn "user $TARGET_USER not found in $ROOT/etc/passwd — user configs not placed"
-    else
-        LIST=$(mktemp)
-        ( cd "$STAGE/user" && find . -type f ) | sed 's|^\./||' > "$LIST"
-        placed=0
-        total=0
-        while IFS= read -r f; do
-            [ -n "$f" ] || continue
-            total=$((total + 1))
-            if install -D -m 0600 -o "${OWNER%:*}" -g "${OWNER#*:}" -- "$STAGE/user/$f" "$ROOT$HOME_DIR/$f"; then
-                placed=$((placed + 1))
-            else
-                warn "failed to place $HOME_DIR/$f"
-            fi
-        done < "$LIST"
-        rm -f "$LIST"
-        # Parent directories belong to the user and must not be group/world-writable.
-        chown -R "$OWNER" -- "$ROOT$HOME_DIR/.config" 2>/dev/null || true
-        log "placed $placed/$total user config(s) in $HOME_DIR at 0600 ($OWNER)"
-        [ "$placed" -eq "$total" ] || warn "CRITICAL: not every user config was placed"
-        # setup.fish records how many user configs it staged; a short payload
-        # places fewer and still matches its own count, so compare against that.
-        USER_COUNT=$(sed -n "s/^RY_USER_COUNT='\([0-9]*\)'$/\1/p" "$STAGE/profile.env")
-        [ "$total" = "${USER_COUNT:-}" ] \
-            || warn "CRITICAL: user config drift — profile.env declares ${USER_COUNT:-?}, found $total"
-        # ry-install keeps its .ry.bak copies under ~/ry-install/backups with
-        # slash-encoded names; move the hook's fstab copy there so ry-verify finds it.
-        if [ -f "$ROOT/etc/fstab.ry.bak" ]; then
-            BAK_DIR="$ROOT$HOME_DIR/ry-install/backups"
-            if install -d -m 0700 -o "${OWNER%:*}" -g "${OWNER#*:}" -- "$ROOT$HOME_DIR/ry-install" "$BAK_DIR" \
-                && mv -- "$ROOT/etc/fstab.ry.bak" "$BAK_DIR/_etc_fstab.ry.bak"; then
-                log "fstab backup moved to $HOME_DIR/ry-install/backups/_etc_fstab.ry.bak"
-            else
-                warn "could not move /etc/fstab.ry.bak into $HOME_DIR/ry-install/backups"
-            fi
+# Create account files with the target user's privileges. Use sibling temporary
+# files so writes never truncate a linked inode or leave a partial config.
+user_write() {
+    # Expand the snippet only inside the target under the account UID.
+    # shellcheck disable=SC2016
+    chroot --userspec="$uid:$gid" --groups="$gid" "$root" /bin/sh -eu -c '
+        umask 077
+        home=$1; rel=$2; policy=$3
+        dst="$home/$rel"; dir=${dst%/*}
+        [ "$(realpath -m -- "$dst")" = "$dst" ] || { echo "Linked or invalid target: $dst" >&2; exit 1; }
+        mkdir -p -- "$dir"
+        [ "$(stat -c %u -- "$dir")" = "$(id -u)" ] || exit 1
+        if [ "$policy" = config ]; then
+            [ -z "$(find "$dir" -maxdepth 0 -perm /022 -print)" ] || { echo "Writable managed parent: $dir" >&2; exit 1; }
+        else
+            # ry-install requires its own private working directories.
+            chmod 0700 -- "$home/ry-install" "$dir"
         fi
-    fi
-fi
+        [ ! -e "$dst" ] || [ -f "$dst" ] || exit 1
+        if [ "$policy" = first ]; then
+            case "$dst" in *.ry.absent) peer=${dst%absent}orig ;; *.ry.orig) peer=${dst%orig}absent ;; *) exit 1 ;; esac
+            [ ! -L "$peer" ] && { [ ! -e "$peer" ] || [ -f "$peer" ]; } || exit 1
+            # A reinstall using an existing home keeps the first baseline,
+            # including its absence marker. Do not publish conflicting markers.
+            if [ -f "$dst" ] || [ -f "$peer" ]; then exit 0; fi
+        fi
+        t=$(mktemp -- "$dir/.ry-install.XXXXXXXX")
+        trap '\''rm -f -- "$t"'\'' EXIT
+        cat > "$t"
+        chmod 0600 -- "$t"
+        mv -fT -- "$t" "$dst"
+    ' sh "$home" "$1" "$2"
+}
 
-log "Stage complete — verify after reboot with: ry-verify.fish --verify"
-exit 0
+post_rc=0
+RY_ROOT_UUID="$root_uuid" chroot "$root" /usr/local/bin/ry-install-post.sh || post_rc=$?
+# The private root-side recovery copies survive failed transactions and retries.
+# Publish only the known filenames. The account never receives a root write
+# through its home, even if the home was reused during a reinstall.
+backup_dir="$root/var/lib/ry-install-iso/backups"
+plain_path "$backup_dir"
+if [ -d "$backup_dir" ]; then
+    for dir in "${backup_dir%/*}" "$backup_dir"; do
+        [ "$(stat -c '%u:%a' -- "$dir")" = 0:700 ] || die "unsafe private recovery directory: $dir"
+    done
+    for base in _boot_loader_loader.conf _etc_kernel_cmdline _etc_sdboot-manage.conf _etc_mkinitcpio.conf _etc_fstab; do
+        for suffix in orig absent bak; do
+            name="$base.ry.$suffix"; src="$backup_dir/$name"
+            [ ! -L "$src" ] || die "linked private recovery file: $name"
+            [ -f "$src" ] || continue
+            [ "$(stat -c '%u:%h:%a' -- "$src")" = 0:1:600 ] || die "unsafe private recovery file: $name"
+            policy=first; [ "$suffix" != bak ] || policy=latest
+            user_write "ry-install/backups/$name" "$policy" < "$src" || die "could not publish recovery file $name (post hook status $post_rc)"
+        done
+    done
+fi
+[ "$post_rc" -eq 0 ] || die "target post-install hook failed (status $post_rc); see $logfile"
+
+while IFS= read -r rel || [ -n "$rel" ]; do
+    user_write "$rel" config < "$stage/user/$rel" || die "could not install $home/$rel"
+done < "$stage/user.paths"
+log "Installed $count user configs at 0600; after reboot run ry-verify.fish --verify as $target_user"

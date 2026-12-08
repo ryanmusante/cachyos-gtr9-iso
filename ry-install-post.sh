@@ -1,159 +1,264 @@
 #!/bin/bash
-# ry-install Calamares post-install hook
-# Runs as root in the chroot of the installed system via the shellprocess module
-# v7.302.0 — 2026-11-22
-set -euo pipefail
+# Apply the 7.309.0 profile inside the mounted Calamares target.
+set -Eeuo pipefail
+export LC_ALL=C
+umask 022
 
-# Log to a persistent file for debugging; keep stdout/stderr separated so
-# Calamares can distinguish info from errors.
-# NOTE: Two tee processes write to the same file — line interleaving is
-# theoretically possible under extreme load but negligible in practice
-# (line-buffered writes, low output volume).
-LOG="/var/log/ry-install-post.log"
+LOG=/var/log/ry-install-post.log
 exec > >(tee -a "$LOG") 2> >(tee -a "$LOG" >&2)
+log()  { printf '[ry-install-post] %s\n' "$*"; }
+warn() { printf '[ry-install-post] WARN: %s\n' "$*" >&2; }
+die()  { printf '[ry-install-post] FAIL: %s\n' "$*" >&2; exit 1; }
 
-log() { echo "[ry-install-post] $*"; }
-warn() { echo "[ry-install-post] WARN: $*" >&2; }
-
-STAGE="/usr/local/share/ry-install"
-SYSDIR="$STAGE/system"
-
-# ry-install.fish refuses to run as root and ry-verify.fish needs an interactive
-# sudo, so neither can drive this stage. The profile is applied from the staged
-# bytes plus profile.env, both produced by setup.fish from the same script.
-if [ ! -r "$STAGE/profile.env" ]; then
-    warn "CRITICAL: $STAGE/profile.env missing — setup.fish did not stage the profile"
-    exit 1
-fi
+STAGE=/usr/local/share/ry-install
+SYSDIR=$STAGE/system
+BACKUPS=/var/lib/ry-install-iso/backups
+[[ -r $STAGE/profile.env && -r $STAGE/system.paths ]] || die "staged manifest missing"
+# The live stage verified these files before invoking this hook.
 # shellcheck source=/dev/null
 . "$STAGE/profile.env"
-log "profile.env v${RY_VERSION:-unknown} loaded"
+for key in RY_VERSION RY_STAGED_COUNT RY_KERNEL_PARAMS RY_COUNTRY RY_PKGS_ADD RY_PKGS_DEL RY_VULKAN_PKGS RY_MASK RY_ENABLE; do
+    [[ -n ${!key:-} ]] || die "$key missing in the profile manifest"
+done
+[[ $RY_STAGED_COUNT =~ ^[1-9][0-9]*$ ]] || die "invalid staged count"
+mapfile -t destinations < "$STAGE/system.paths"
+[[ ${#destinations[@]} == "$RY_STAGED_COUNT" ]] || die "system.paths count differs from the manifest"
+declare -A seen=()
+for dst in "${destinations[@]}"; do
+    [[ $dst == /etc/* || $dst == /boot/loader/loader.conf ]] || die "unexpected system destination: $dst"
+    [[ $dst != /etc/kernel/cmdline && $(realpath -ms -- "$dst") == "$dst" ]] || die "invalid staged destination: $dst"
+    [[ -z ${seen[$dst]+x} ]] || die "duplicate destination: $dst"
+    seen[$dst]=1
+    [[ -f $SYSDIR$dst && ! -L $SYSDIR$dst && -s $SYSDIR$dst ]] || die "missing or invalid payload: $dst"
+done
+for dst in /boot/loader/loader.conf /etc/mkinitcpio.conf /etc/sdboot-manage.conf /etc/iw-regdomain; do
+    [[ -n ${seen[$dst]+x} ]] || die "missing required staged file: $dst"
+done
+read -ra add <<< "$RY_PKGS_ADD"
+read -ra del <<< "$RY_PKGS_DEL"
+read -ra vulkan <<< "$RY_VULKAN_PKGS"
+read -ra mask <<< "$RY_MASK"
+read -ra enable <<< "$RY_ENABLE"
+log "Applying profile $RY_VERSION"
 
-for v in RY_KERNEL_PARAMS RY_MASK RY_ENABLE RY_PKGS_DEL RY_STAGED_COUNT; do
-    if [ -z "${!v:-}" ]; then
-        warn "CRITICAL: $v empty in profile.env"
-        exit 1
+[[ -s /etc/fstab && ! -L /etc/fstab ]] || die "target fstab missing, empty or a symlink"
+root_spec=$(awk '$1 !~ /^#/ && $2 == "/" { n++; dev=$1 } END { if (n != 1) exit 1; print dev }' /etc/fstab) || die "expected one root row in target fstab"
+# The embedded initramfs has no crypt, LVM or RAID assembly hooks, and the
+# generator writes no rootflags. Refuse known dependencies before replacing
+# the working Calamares configuration. The live stage also probes the devices.
+case "$root_spec" in
+    /dev/mapper/*|/dev/md*|/dev/dm-*) die "the target root needs a mapped/assembled device: $root_spec" ;;
+esac
+if [[ -f /etc/kernel/cmdline ]] && grep -Eq '(^|[[:space:]])(rd\.(luks|lvm|md|dm)\.(uuid|name|lv)=|crypt(device|key)=)' /etc/kernel/cmdline; then
+    die "target cmdline needs storage options omitted by the profile"
+fi
+selector_uuid() {
+    local selector=$1 device
+    case "$selector" in
+        UUID=*) printf '%s\n' "${selector#UUID=}"; return ;;
+        PARTUUID=*|LABEL=*|PARTLABEL=*) device=$(findfs "$selector") || return 1 ;;
+        /dev/*) device=$selector ;;
+        *) return 1 ;;
+    esac
+    blkid -s UUID -o value -- "$device"
+}
+fstab_uuid=$(selector_uuid "$root_spec") || die "cannot resolve target fstab root $root_spec"
+uuid=${RY_ROOT_UUID:-$fstab_uuid}
+[[ $uuid =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] || die "cannot resolve a valid target filesystem UUID"
+[[ ${fstab_uuid,,} == "${uuid,,}" ]] || die "target mount UUID and fstab disagree"
+# The caller checked the target mountpoints outside the chroot. Recheck the
+# actual filesystem here; writes into an unmounted /boot would disappear.
+[[ $(stat -f -c %T /boot) == msdos ]] || die "/boot is not the mounted FAT ESP"
+bootctl --esp-path=/boot is-installed >/dev/null || die "systemd-boot is not installed on the target ESP"
+[[ $(sed -n '/^[[:space:]]*LINUX_OPTIONS=/p' "$SYSDIR/etc/sdboot-manage.conf") == "LINUX_OPTIONS=\"$RY_KERNEL_PARAMS\"" ]] || die "staged LINUX_OPTIONS differs from the profile"
+grep -Fxq -- "COUNTRY=$RY_COUNTRY" "$SYSDIR/etc/iw-regdomain" || die "staged regulatory domain differs from profile"
+[[ ! -e /var/lib/pacman/db.lck ]] || die "target pacman database is locked"
+
+work=$(mktemp -d)
+pending=""
+snapshot=""
+rollback_armed=false
+recovery=${BACKUPS%/*}/package-recovery
+cleanup() {
+    local status=$?
+    trap - EXIT ERR
+    [[ -z $pending ]] || rm -f -- "$pending"
+    pending=""
+    if [[ $rollback_armed == true ]]; then
+        if [[ -e /var/lib/pacman/db.lck ]]; then warn "package database locked: recovery snapshot retained at $recovery"
+        else restore_seed; fi
+    fi
+    [[ -z $snapshot ]] || rm -rf -- "$snapshot"
+    rm -rf -- "$work"
+    return "$status"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'warn "line $LINENO failed (status $?). Inspect $LOG before rebooting."' ERR
+[[ $(realpath -m -- "$BACKUPS") == "$BACKUPS" ]] || die "private backup path contains a symlink"
+for dir in "${BACKUPS%/*}" "$BACKUPS"; do
+    if [[ -e $dir ]]; then
+        [[ -d $dir && $(stat -c '%u:%g:%a' -- "$dir") == 0:0:700 ]] || die "unsafe backup directory: $dir"
     fi
 done
+install -d -m 0700 -- "${BACKUPS%/*}" "$BACKUPS"
 
-# 1. Install the staged managed configs
-# Staged rather than overlaid: /boot in the airootfs is the live ISO's boot
-# directory, not the target ESP, and an /etc overlay would also apply the
-# profile to the live environment. Modes mirror ry-install: system files 0644.
-log "Installing staged configs from $SYSDIR..."
-if [ ! -d "$SYSDIR" ]; then
-    warn "CRITICAL: $SYSDIR missing — no configs to install"
-    exit 1
-fi
-# setup.fish records how many configs it staged. Comparing against what is on
-# disk catches a truncated payload, which counting only what is found cannot.
-STAGED_FOUND=$(find "$SYSDIR" -type f | wc -l)
-if [ "$STAGED_FOUND" -ne "$RY_STAGED_COUNT" ]; then
-    warn "CRITICAL: staged config drift — profile.env declares $RY_STAGED_COUNT, found $STAGED_FOUND"
-    exit 1
-fi
-INSTALLED=0
-STAGED_TOTAL=0
-while IFS= read -r -d '' src; do
-    STAGED_TOTAL=$((STAGED_TOTAL + 1))
-    dst="${src#"$SYSDIR"}"
-    if install -D -m 0644 -- "$src" "$dst"; then
-        INSTALLED=$((INSTALLED + 1))
-    else
-        warn "Failed to install $dst"
+# Flush each completed temporary file before replacing the destination. Source
+# and destination may be on different filesystems, including the FAT ESP.
+atomic_copy() {
+    local src=$1 dst=$2 mode=$3 dir
+    dir=$(dirname -- "$dst")
+    [[ $(realpath -m -- "$dir") == "$dir" ]] || die "symlink in destination directory: $dir"
+    mkdir -p -- "$dir"
+    pending=$(mktemp -- "$dir/.ry-iso.XXXXXXXX")
+    cat -- "$src" > "$pending"
+    if [[ $mode == from-source ]]; then
+        chown --reference="$src" -- "$pending"
+        chmod --reference="$src" -- "$pending"
+    elif [[ $mode == preserve ]]; then
+        chown --reference="$dst" -- "$pending"
+        chmod --reference="$dst" -- "$pending"
+    elif [[ $dst != /boot/* ]]; then
+        chmod "$mode" -- "$pending"
     fi
-done < <(find "$SYSDIR" -type f -print0)
-log "Installed $INSTALLED/$STAGED_TOTAL staged configs"
-if [ "$INSTALLED" -ne "$STAGED_TOTAL" ]; then
-    warn "CRITICAL: not every managed config was installed — verify before rebooting"
-fi
+    sync -- "$pending"
+    mv -fT -- "$pending" "$dst"
+    pending=""
+    sync -- "$dir" || warn "could not flush directory $dir"
+    cmp -s -- "$src" "$dst" || die "read-back mismatch for $dst"
+}
 
-# 2. Generate /etc/kernel/cmdline (runtime UUID + kernel params)
-# NOTE: sdboot-manage reads LINUX_OPTIONS from /etc/sdboot-manage.conf (staged
-# above) for boot entry generation — it does NOT read /etc/kernel/cmdline.
-# This file is written for:
-#   - UKI compatibility (mkinitcpio reads it when building unified images)
-#   - kernel-install, should anything call it (it reads this before /proc/cmdline)
-#   - Diagnostic reference (ry-verify --verify checks it)
-# The root UUID is not needed in LINUX_OPTIONS — sdboot-manage detects it.
-log "Generating /etc/kernel/cmdline..."
-# ry-install-stage.sh resolves this outside the chroot and appends it to
-# profile.env. `findmnt -no UUID /` in here would read the live system's
-# mountinfo and answer for the ISO, so it is not consulted at all.
-UUID="${RY_ROOT_UUID:-}"
-# Fallback: parse /etc/fstab (written by Calamares before shellprocess runs).
-# Do NOT use `mount | awk` — inside the chroot it resolves the host root.
-if [ -z "$UUID" ]; then
-    UUID=$(awk '$2 == "/" && $1 ~ /^UUID=/ { sub(/^UUID=/, "", $1); print $1; exit }' /etc/fstab 2>/dev/null) || true
-fi
-if [ -z "$UUID" ]; then
-    # Last resort: blkid on the device named by fstab
-    ROOT_DEV=$(awk '$2 == "/" { print $1; exit }' /etc/fstab 2>/dev/null) || true
-    if [ -n "$ROOT_DEV" ]; then
-        UUID=$(blkid -s UUID -o value "$ROOT_DEV" 2>/dev/null) || true
+save_backup() {
+    local dst=$1 base candidate original
+    base="$BACKUPS/${dst//\//_}"
+    for candidate in "$base.ry.bak" "$base.ry.orig" "$base.ry.absent"; do
+        [[ ! -e $candidate && ! -L $candidate ]] && continue
+        [[ -f $candidate && ! -L $candidate && $(stat -c '%u:%g:%a:%h' -- "$candidate") == 0:0:600:1 ]] || die "unsafe backup: $candidate"
+    done
+    if [[ ! -f $dst ]]; then
+        [[ -e $base.ry.orig || -e $base.ry.absent || -e $base.ry.bak ]] || atomic_copy /dev/null "$base.ry.absent" 0600
+        return 0
     fi
-fi
-if [ -z "$UUID" ]; then
-    warn "CRITICAL: cannot detect the root UUID — /etc/kernel/cmdline not written"
-    warn "CRITICAL: the system may not boot; create /etc/kernel/cmdline by hand"
-else
-    install -d -m 0755 /etc/kernel
-    printf 'rw root=UUID=%s %s\n' "$UUID" "$RY_KERNEL_PARAMS" > /etc/kernel/cmdline
-    chmod 0644 /etc/kernel/cmdline
-    WRITTEN=$(cat /etc/kernel/cmdline 2>/dev/null || true)
-    if [[ "$WRITTEN" == *"UUID=${UUID}"* ]]; then
-        log "Wrote /etc/kernel/cmdline with UUID=$UUID"
-    else
-        warn "CRITICAL: /etc/kernel/cmdline read-back mismatch"
-        warn "Expected UUID=$UUID, got: $WRITTEN"
+    if [[ ! -e $base.ry.orig && ! -e $base.ry.absent ]]; then
+        original=$dst
+        for candidate in "$base.ry.bak" "$dst.ry.bak" "$dst.ry.orig"; do
+            if [[ -f $candidate && -s $candidate && ! -L $candidate ]]; then original=$candidate; fi
+        done
+        atomic_copy "$original" "$base.ry.orig" 0600
     fi
-fi
+    atomic_copy "$dst" "$base.ry.bak" 0600
+}
 
-# 3. Verify LINUX_OPTIONS in /etc/sdboot-manage.conf (authoritative for entries)
-# The staged file already carries it. This is the safety net for a stale stage:
-# the last active assignment must equal the profile's kernel parameters.
-SDBOOT_CONF="/etc/sdboot-manage.conf"
-if [ -f "$SDBOOT_CONF" ]; then
-    CURRENT_OPTS=$(sed -n 's/^[[:space:]]*LINUX_OPTIONS="\(.*\)"[[:space:]]*$/\1/p' "$SDBOOT_CONF" | tail -n 1)
-    if ! grep -q '^[[:space:]]*LINUX_OPTIONS=' "$SDBOOT_CONF"; then
-        warn "LINUX_OPTIONS not set in $SDBOOT_CONF — injecting from profile.env"
-        printf 'LINUX_OPTIONS="%s"\n' "$RY_KERNEL_PARAMS" >> "$SDBOOT_CONF"
-        log "Appended LINUX_OPTIONS to $SDBOOT_CONF"
-    elif [ "$CURRENT_OPTS" = "$RY_KERNEL_PARAMS" ]; then
-        log "Verified: LINUX_OPTIONS matches profile.env"
-    else
-        warn "CRITICAL: LINUX_OPTIONS in $SDBOOT_CONF differs from profile.env — stale stage?"
-        warn "  have: $CURRENT_OPTS"
-        warn "  want: $RY_KERNEL_PARAMS"
-    fi
-else
-    warn "$SDBOOT_CONF not found — sdboot-manage gen may produce incomplete entries"
-fi
-
-# 3b. Verify COUNTRY in /etc/iw-regdomain against profile.env
-# Same class of safety net as LINUX_OPTIONS above: catches a stale stage whose
-# regdomain byte no longer matches the value ry-install ships.
-if [ -n "${RY_COUNTRY:-}" ]; then
-    if [ -f /etc/iw-regdomain ]; then
-        if grep -q "^COUNTRY=${RY_COUNTRY}\$" /etc/iw-regdomain; then
-            log "Verified: /etc/iw-regdomain COUNTRY=$RY_COUNTRY"
-        else
-            warn "/etc/iw-regdomain does not carry COUNTRY=$RY_COUNTRY — stale stage?"
+deploy() {
+    local src=$1 dst=$2 mode=${3:-0644} dir
+    dir=$(dirname -- "$dst")
+    [[ $(realpath -m -- "$dir") == "$dir" ]] || die "symlink in destination directory: $dir"
+    [[ ! -L $dst && ( ! -e $dst || -f $dst ) ]] || die "unexpected file type at $dst"
+    if [[ -f $dst ]] && cmp -s -- "$src" "$dst"; then
+        if [[ $mode != preserve && $dst != /boot/* ]]; then
+            if [[ $(stat -c %h -- "$dst") == 1 ]]; then
+                chown 0:0 -- "$dst"
+                chmod "$mode" -- "$dst"
+            else
+                atomic_copy "$src" "$dst" "$mode"
+            fi
         fi
-    else
-        warn "/etc/iw-regdomain not found — wireless regdomain not applied"
+        return 0
     fi
-fi
+    case "$dst" in
+        /boot/loader/loader.conf|/etc/kernel/cmdline|/etc/sdboot-manage.conf|/etc/mkinitcpio.conf|/etc/fstab)
+            save_backup "$dst" ;;
+    esac
+    atomic_copy "$src" "$dst" "$mode"
+    log "Installed $dst"
+}
 
-# 4. Apply the ext4 mount options ry-verify expects
-# Calamares writes /etc/fstab before shellprocess runs. The rewrite below is the
-# same contract ry-install applies: ext4 rows gain noatime,lazytime,commit=10 and
-# lose defaults/relatime/atime/strictatime/nolazytime and any second commit=;
-# every other row is byte-preserved.
-log "Applying ext4 mount options to /etc/fstab..."
-if [ -f /etc/fstab ]; then
-    FSTAB_TMP=$(mktemp)
-    if awk '
+mki=/etc/mkinitcpio.conf
+archiso=/etc/mkinitcpio.conf.d/archiso.conf
+[[ ! -L $mki && ( ! -e $mki || -f $mki ) ]] || die "invalid $mki"
+restore_seed() {
+    [[ -d $recovery && ! -L $recovery && $(stat -c '%u:%g:%a' "$recovery") == 0:0:700 ]] || die "invalid package recovery directory: $recovery"
+    if [[ -f $recovery/mki.before ]]; then atomic_copy "$recovery/mki.before" "$mki" from-source
+    elif [[ -f $recovery/mki.absent ]]; then rm -f -- "$mki"; fi
+    if [[ -f $recovery/archiso.before ]]; then atomic_copy "$recovery/archiso.before" "$archiso" from-source; fi
+    rm -rf -- "$recovery"
+    log "Restored the pre-transaction initramfs configuration"
+}
+if [[ -e $recovery || -L $recovery ]]; then restore_seed; fi
+# Keep the pre-seed bytes on the installed filesystem so a timeout, signal or
+# power interruption does not discard them. The next unlocked run restores
+# a pending snapshot before making its own.
+snapshot=$(mktemp -d -- "${BACKUPS%/*}/.package-XXXXXXXX")
+if ! cmp -s -- "$SYSDIR$mki" "$mki"; then
+    if [[ -f $mki ]]; then cp -p -- "$mki" "$snapshot/mki.before"; sync -- "$snapshot/mki.before"
+    else touch "$snapshot/mki.absent"; fi
+fi
+if [[ -e $archiso || -L $archiso ]]; then
+    [[ -f $archiso && ! -L $archiso ]] || die "invalid $archiso"
+    cp -p -- "$archiso" "$snapshot/archiso.before"
+    sync -- "$snapshot/archiso.before"
+fi
+sync -- "$snapshot"
+mv -T -- "$snapshot" "$recovery"
+snapshot=""
+sync -- "${BACKUPS%/*}"
+rollback_armed=true
+deploy "$SYSDIR$mki" "$mki"
+if [[ -f $recovery/archiso.before ]]; then rm -- "$archiso"; fi
+
+# pacman can return zero after a post-transaction hook fails. A mirror error
+# alone is recoverable when pacman successfully retrieved the file elsewhere.
+pacman_tx() {
+    local -a result=(0 0)
+    timeout --signal=INT --kill-after=600 7200 pacman "$@" 2>&1 | tee "$work/pacman.log" || result=("${PIPESTATUS[@]}")
+    (( result[1] == 0 )) || die "could not record pacman transaction"
+    (( result[0] == 0 )) || return "${result[0]}"
+    if awk '/^(error: |==> ERROR: )/ && !/^error: failed retrieving file / {found=1} END {exit !found}' "$work/pacman.log"; then
+        die "pacman reported hook or scriptlet errors; inspect $LOG"
+    fi
+}
+log "Updating the target's packages"
+pacman -Qq > "$work/packages"
+targets=("${add[@]}")
+for pkg in "${vulkan[@]}"; do
+    if ! grep -Fxq -- "$pkg" "$work/packages"; then targets+=("$pkg"); fi
+done
+upgraded=false
+for action in -Syu -Syyu; do
+    if pacman_tx "$action" --needed --noconfirm -- "${targets[@]}"; then upgraded=true; break; fi
+    [[ ! -e /var/lib/pacman/db.lck ]] || die "database locked after the system upgrade failed"
+    if grep -Eq '^:: .* and .* are in conflict|^error: unresolvable package conflicts detected' "$work/pacman.log"; then
+        # Upgrade independently before a targeted swap. The conflict-removal
+        # answer is never applied to the unrestricted full-system upgrade.
+        if pacman_tx "$action" --needed --noconfirm; then upgraded=true; break; fi
+        [[ ! -e /var/lib/pacman/db.lck ]] || die "database locked after the system upgrade failed"
+    fi
+    if [[ $action == -Syu ]]; then warn "retrying the full upgrade with a fresh sync database"; fi
+done
+[[ $upgraded == true ]] || die "system upgrade failed"
+pacman -Qq > "$work/packages"
+missing=()
+for pkg in "${targets[@]}"; do
+    if ! grep -Fxq -- "$pkg" "$work/packages"; then missing+=("$pkg"); fi
+done
+if (( ${#missing[@]} )); then
+    pacman_tx -S --needed --noconfirm --ask=4 -- "${missing[@]}" || die "profile package transaction failed"
+fi
+pacman -Qq > "$work/packages"
+for pkg in "${add[@]}" "${vulkan[@]}"; do grep -Fxq -- "$pkg" "$work/packages" || die "profile package missing: $pkg"; done
+pacman_tx -D --asexplicit -- "${add[@]}" || die "marking profile packages explicit failed"
+rollback_armed=false
+rm -rf -- "$recovery"
+sync -- "${BACKUPS%/*}" || warn "could not flush completed package checkpoint"
+
+for dst in "${destinations[@]}"; do deploy "$SYSDIR$dst" "$dst"; done
+printf 'rw root=UUID=%s %s\n' "$uuid" "$RY_KERNEL_PARAMS" > "$work/cmdline"
+deploy "$work/cmdline" /etc/kernel/cmdline
+
+# Rewrite only ext4 option fields. Preserve other rows, spacing, and comments.
+awk '
 /^[ \t]*#/ || NF < 4 { print; next }
 $3 != "ext4" { print; next }
 $4 ~ /^[0-9]+$/ { print; next }
@@ -181,161 +286,113 @@ $4 ~ /(^|,)noatime(,|$)/ && $4 ~ /(^|,)lazytime(,|$)/ && $4 ~ /(^|,)commit=10(,|
     }
     match(substr($0, pos), /[^ \t]+/)
     print substr($0, 1, pos + RSTART - 2) out substr($0, pos + RSTART + RLENGTH - 1)
-}' /etc/fstab > "$FSTAB_TMP" && [ -s "$FSTAB_TMP" ]; then
-        cp -- /etc/fstab /etc/fstab.ry.bak
-        cat -- "$FSTAB_TMP" > /etc/fstab
-        log "fstab rewritten (backup at /etc/fstab.ry.bak)"
-    else
-        warn "fstab rewrite produced no output — leaving /etc/fstab untouched"
-    fi
-    rm -f "$FSTAB_TMP"
-else
-    warn "/etc/fstab not found — skipping mount-option rewrite"
+}' /etc/fstab > "$work/fstab"
+[[ -s $work/fstab ]] || die "empty fstab rewrite"
+# awk emits a newline after every record. Match an originally unterminated
+# last line so an otherwise unchanged fstab stays byte-identical.
+if [[ $(tail -c 1 /etc/fstab | wc -l) == 0 ]]; then truncate -s -1 -- "$work/fstab"; fi
+if ! cmp -s -- /etc/fstab "$work/fstab"; then
+    findmnt --verify --tab-file "$work/fstab" || die "rewritten fstab failed validation"
+    deploy "$work/fstab" /etc/fstab preserve
 fi
 
-# 5. Drop live-ISO-only initramfs configuration
-# archiso.conf pins the live HOOKS list and is sourced after /etc/mkinitcpio.conf,
-# so it would override the staged HOOKS on the installed system.
-ARCHISO_MKI="/etc/mkinitcpio.conf.d/archiso.conf"
-if [ -f "$ARCHISO_MKI" ]; then
-    rm -f "$ARCHISO_MKI"
-    log "Removed $ARCHISO_MKI (live-environment override)"
-fi
-
-# 6. Install the profile packages
-# An online CachyOS install builds the target with pacstrap plus the netinstall
-# selection; the ISO package list only ever reaches the live environment. The
-# profile's own packages therefore have to be installed here, before anything
-# enables a unit one of them owns or rebuilds an initramfs one of them feeds.
-# As in ry-install, the Vulkan drivers ride along and --ask=4 answers yes to a
-# conflict removal (pipewire-jack replaces jack2), which --noconfirm alone refuses.
-PKGS_WANT="${RY_PKGS_ADD:-} ${RY_VULKAN_PKGS:-}"
-if [ -n "${PKGS_WANT// /}" ]; then
-    log "Installing profile packages..."
-    # shellcheck disable=SC2086
-    if ! pacman -S --needed --noconfirm --ask=4 -- $PKGS_WANT; then
-        warn "Batch install failed — falling back to per-package install"
-        for pkg in $PKGS_WANT; do
-            pacman -S --needed --noconfirm --ask=4 -- "$pkg" || warn "Failed to install $pkg"
-        done
-    fi
-    PKGS_MISSING=""
-    for pkg in $PKGS_WANT; do
-        pacman -Qi "$pkg" &>/dev/null || PKGS_MISSING="$PKGS_MISSING $pkg"
-    done
-    if [ -n "$PKGS_MISSING" ]; then
-        warn "Not installed:${PKGS_MISSING}"
-    else
-        log "All profile packages installed"
-    fi
-fi
-
-# 7. Mask services
-log "Masking services..."
-MASKED=0
-# shellcheck disable=SC2086
-for svc in $RY_MASK; do
-    # Plain mask, not `mask --now`: there is no running systemd in the chroot.
-    if systemctl mask "$svc"; then
-        MASKED=$((MASKED + 1))
-    else
-        warn "Failed to mask $svc"
-    fi
+pacman -Qq > "$work/packages"
+remove=()
+for pkg in "${del[@]}"; do
+    if grep -Fxq -- "$pkg" "$work/packages"; then remove+=("$pkg"); fi
 done
-log "Masked $MASKED service(s)"
-
-# 8. Enable services
-log "Enabling services..."
-ENABLED=0
-ENABLE_TOTAL=0
-# shellcheck disable=SC2086
-for svc in $RY_ENABLE; do
-    ENABLE_TOTAL=$((ENABLE_TOTAL + 1))
-    if systemctl enable "$svc"; then
-        ENABLED=$((ENABLED + 1))
-    else
-        warn "Failed to enable $svc"
-    fi
+if (( ${#remove[@]} )); then
+    pacman_tx -Rns --noconfirm -- "${remove[@]}" || die "conflicting package removal failed"
+fi
+pacman -Qq > "$work/packages"
+for pkg in "${add[@]}" "${vulkan[@]}"; do grep -Fxq -- "$pkg" "$work/packages" || die "required package missing after removals: $pkg"; done
+for pkg in "${del[@]}"; do
+    if grep -Fxq -- "$pkg" "$work/packages"; then die "conflicting package still installed: $pkg"; fi
 done
-log "Enabled $ENABLED/$ENABLE_TOTAL service(s)"
 
-# 9. Re-mark the profile's own packages explicit, then remove the conflicting set
-RM_OP="-Rns"
-# Mirrors ry-install: -D --asexplicit first so a later -Rns cannot orphan a
-# PKGS_ADD member that arrived as someone else's dependency.
-if [ -n "${RY_PKGS_ADD:-}" ]; then
-    PKGS_PRESENT=""
-    # shellcheck disable=SC2086
-    for pkg in $RY_PKGS_ADD; do
-        if pacman -Qi "$pkg" &>/dev/null; then
-            PKGS_PRESENT="$PKGS_PRESENT $pkg"
+# Query unit-file state only. There is no target service manager in a chroot.
+for op in mask enable; do
+    if [[ $op == mask ]]; then units=("${mask[@]}"); wanted=masked
+    else units=("${enable[@]}"); wanted=enabled; fi
+    for unit in "${units[@]}"; do
+        rc=0
+        state=$(systemctl --root=/ is-enabled -- "$unit" 2>/dev/null) || rc=$?
+        if [[ $state == not-found || ( -z $state && $rc == 4 ) ]]; then
+            if [[ $op == enable ]]; then warn "expected unit not installed: $unit"
+            else log "Skipping absent unit $unit"; fi
+            continue
         fi
+        [[ $state == "$wanted" ]] && continue
+        systemctl --root=/ "$op" -- "$unit" || die "could not $op $unit"
+        state=$(systemctl --root=/ is-enabled -- "$unit" 2>/dev/null) || true
+        [[ $state == "$wanted" ]] || die "$unit state is '$state', expected '$wanted'"
     done
-    PKGS_PRESENT="${PKGS_PRESENT# }"
-    if [ -n "$PKGS_PRESENT" ]; then
-        # shellcheck disable=SC2086
-        if ! pacman -D --asexplicit -- $PKGS_PRESENT >/dev/null; then
-            # As ry-install does: without the explicit marks a -s cascade could take a PKGS_ADD member
-            RM_OP="-Rn"
-            warn "pacman -D --asexplicit reported an error — removing without -s"
-        else
-            log "Marked explicit: $PKGS_PRESENT"
-        fi
-    fi
-fi
-
-log "Removing conflicting packages..."
-PKGS_INSTALLED=""
-# shellcheck disable=SC2086
-for pkg in $RY_PKGS_DEL; do
-    if pacman -Qi "$pkg" &>/dev/null; then
-        PKGS_INSTALLED="$PKGS_INSTALLED $pkg"
-    fi
 done
-PKGS_INSTALLED="${PKGS_INSTALLED# }"
-if [ -n "$PKGS_INSTALLED" ]; then
-    log "Installed targets: $PKGS_INSTALLED"
-    # Single call so pacman resolves the removal order (a bootanimation package
-    # depends on plymouth — removing both at once avoids a reverse-dep failure).
-    # shellcheck disable=SC2086
-    if ! pacman "$RM_OP" --noconfirm -- $PKGS_INSTALLED; then
-        warn "Batch removal failed — falling back to per-package removal"
-        for pkg in $PKGS_INSTALLED; do
-            pacman "$RM_OP" --noconfirm -- "$pkg" || warn "Failed to remove $pkg"
-        done
-    fi
-else
-    log "No conflicting packages installed — nothing to remove"
-fi
 
-# 10. Rebuild the initramfs
-log "Rebuilding initramfs..."
-if ! mkinitcpio -P; then
-    warn "CRITICAL: mkinitcpio failed — the system may not boot"
-    exit 1
-fi
+log "Rebuilding the verified target boot configuration"
+mkinitcpio -P || die "mkinitcpio failed"
+sdboot-manage --esp-path=/boot gen || die "boot entry generation failed"
+# Calamares manages the firmware boot order. Update only this target ESP.
+bootctl --esp-path=/boot --no-variables --graceful update || die "systemd-boot binary refresh failed"
+shopt -s nullglob
+kernels=(/boot/vmlinuz-*)
+initramfs=(/boot/initramfs-*.img)
+(( ${#kernels[@]} && ${#initramfs[@]} )) || die "missing kernel or initramfs image on the ESP"
+for file in "${kernels[@]}" "${initramfs[@]}"; do
+    [[ -f $file && -s $file ]] || die "invalid boot image: $file"
+done
+check_entry_image() {
+    local entry=$1 image=$2 canonical
+    [[ /${image#/}/ != */../* ]] || die "parent traversal in $entry: $image"
+    canonical=$(realpath -e -- "/boot/${image#/}") || die "missing image in $entry: $image"
+    [[ $canonical == /boot/* && -f $canonical && -s $canonical ]] || die "invalid image in $entry: $image"
+}
+linux_entries=0
+read -ra profile_options <<< "$RY_KERNEL_PARAMS"
+declare -A native=()
+for pkgfile in /usr/lib/modules/*/pkgbase; do
+    [[ -s $pkgfile ]] || continue
+    pkgbase=$(cat -- "$pkgfile")
+    [[ $pkgbase =~ ^[a-zA-Z0-9@._+-]+$ ]] || die "invalid kernel package name in $pkgfile"
+    native[$pkgbase]=1
+done
+shopt -s nocaseglob
+for entry in /boot/loader/entries/*.conf; do
+    [[ ${entry##*/} != [aA][uU][tT][oO]-* && -f $entry ]] || continue
+    kernel=$(awk '$1=="linux" { sub(/^[[:space:]]*linux[[:space:]]+/,""); sub(/[[:space:]]+$/,""); value=$0 } END { print value }' "$entry")
+    [[ -n $kernel ]] || continue
+    check_entry_image "$entry" "$kernel"
+    awk '$1=="initrd" { sub(/^[[:space:]]*initrd[[:space:]]+/,""); sub(/[[:space:]]+$/,""); print }' "$entry" > "$work/initrds"
+    [[ -s $work/initrds ]] || die "no initrd listed in $entry"
+    while IFS= read -r image; do check_entry_image "$entry" "$image"; done < "$work/initrds"
+    base=${entry##*/}
+    base=${base%.conf}
+    base=${base%-fallback}
+    # A manager-generated native entry is named for the installed pkgbase.
+    # Foreign Linux entries may use an independent root and kernel options.
+    [[ -n ${native[$base]+x} ]] || continue
+    [[ ${kernel#/} == "vmlinuz-$base" ]] || die "incorrect native kernel for $entry: $kernel"
+    # BLS combines repeated options lines. systemd-boot-manager 23 also
+    # appends LINUX_OPTIONS, so duplicate complete tokens are valid.
+    options=$(awk '$1=="options" { for(i=2; i<=NF; i++) printf "%s ", $i }' "$entry")
+    read -ra words <<< "$options"
+    root_seen=false
+    access=""
+    for word in "${words[@]}"; do
+        case "$word" in
+            root=*) selected=$(selector_uuid "${word#root=}") || die "unresolved root in $entry: $word"
+                    [[ ${selected,,} == "${uuid,,}" ]] || die "wrong root in $entry: $word"
+                    root_seen=true ;;
+            ro|rw) access=$word ;;
+        esac
+    done
+    [[ $root_seen == true && $access == rw ]] || die "$entry must select the target root and mount it rw"
+    [[ $entry == *-fallback.conf ]] && continue
+    for token in "${profile_options[@]}"; do
+        [[ " $options" == *" $token "* ]] || die "$entry lacks kernel option $token"
+    done
+    linux_entries=$((linux_entries + 1))
+done
+(( linux_entries )) || die "no valid native non-fallback Linux boot entry was generated"
+log "Verified $linux_entries non-fallback Linux boot entry/entries. After reboot run ry-verify.fish --verify as the installed user."
 
-# 11. Regenerate the boot entries
-log "Updating bootloader..."
-if ! command -v sdboot-manage &>/dev/null; then
-    warn "CRITICAL: sdboot-manage not found"
-    exit 1
-fi
-if ! sdboot-manage gen; then
-    warn "CRITICAL: sdboot-manage gen failed"
-    exit 1
-fi
-if ! sdboot-manage update; then
-    warn "sdboot-manage update failed — the boot manager may be stale"
-fi
-
-log "Post-install complete — verify after reboot with: ry-verify.fish --verify"
-
-# Flush the process-substitution tee pipes before exit so the log file captures
-# all output. Without this, bash may exit before the background tee processes
-# drain their buffers. Close both inherited FDs to signal EOF, then wait.
-# `|| true` keeps set -e from aborting if a tee exits non-zero (a full log
-# filesystem, say) — the install itself already succeeded.
-exec 1>&- 2>&-
-wait || true
-exit 0

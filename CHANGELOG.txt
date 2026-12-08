@@ -1,3 +1,56 @@
+7.309.0 (2026-12-07)
+--------------------
+
+  Release sources:
+  * ry-install 7.309.0 at 72389257f3cfd604e6fa9fac1d21f36bb1002561.
+  * ry-verify 7.309.0 at 39caf4042bb16fd809f4f6ac4b010eb63b87f3b4.
+  * CachyOS-Live-ISO desktop at 6366e766ee7e4db6b537d4d20e2ae42d3caff747.
+    The attached November snapshot identified itself as 7.302.0 in the
+    scripts and 7.195.0 r1 in the guide. This entry supersedes both.
+
+  Build preparation:
+  * Check both upstream script hashes and versions. Read the literal data
+    declarations independently and require agreement before staging. Support
+    ~/src checkouts and treat an invalid explicit path as an error.
+  * Stage 14 system files and three user configs, including WirePlumber.
+    Generate /etc/kernel/cmdline from the target filesystem UUID. Compare
+    all 17 static file bytes to the audited upstream generators, including
+    on a --force run using the pinned scripts.
+  * Generate exact destination lists, profile.env and a full SHA-256
+    inventory in the build tree. Include the two RADV packages in the live
+    package list alongside the 18 additions and comment out active removals.
+  * Patch permissions and the Calamares launcher in the reviewed ISO tree.
+    Fail when the expected layout or registration changes. Prepare in a
+    temporary tree under an advisory lock before publishing. --replace
+    retains the previous tree and enforces the normal verifier gate.
+    --force also retains the tree and explicitly bypasses the host verifier.
+
+  Live installation:
+  * Register exactly one shellprocess instance immediately before umount.
+    Handle repeated registration and fail if the settings are ambiguous.
+    Let a long-running stage finish and stream its output in Calamares.
+  * Check the root storage layout and the EFI System Partition. Verify
+    complete payload checksums and inventory before and after copying.
+    Use the selected account's UID and GID for its three mode-0600 files.
+  * Apply persistent package, service and boot configuration in the target.
+    Use the mounted root and target fstab for the generated cmdline. Validate
+    boot configuration, local root selectors, normal/fallback entries and
+    referenced kernel/initramfs images before success.
+  * Check package hook diagnostics and respect the pacman database lock.
+    Limit conflict replacements to missing profile targets. After an
+    interrupted package transaction retain the initramfs snapshots on
+    disk when a lock prevents an immediate restore.
+  * Preserve first originals, rolling backups and absent-file markers for
+    upstream's four boot files and changed fstab. Publish recovery files
+    under the installed account's ~/ry-install/backups. Keep private
+    target-side recovery copies across interrupted installs and retries.
+
+  Documentation:
+  * Replace stale counts, clone locations, mode and exit-code descriptions.
+    Document exact revisions and hashes, build prerequisites, ISO testing,
+    target disk layout, build replacement, backups and post-reboot checks.
+    Historical entries below describe the versions named in their headings.
+
 7.195.0 r1 (2026-08-30)
 -----------------------
 
