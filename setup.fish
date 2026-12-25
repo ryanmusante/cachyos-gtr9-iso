@@ -1,13 +1,17 @@
-#!/usr/bin/env fish
+#!/usr/bin/env -S fish --no-config
 # Prepare the CachyOS desktop ISO tree on a configured GTR9 Pro.
-# v7.309.0 — 2026-12-07
+# v7.312.0 — 2026-12-25
 
-set -g VERSION "7.309.0"
-set -g INSTALL_SHA ca1bdb01cb95cdc6e3a73a4685d654ebc59bafeccc8f911b802eda0603469e35
-set -g VERIFY_SHA 4c43caad0b008f7c55da5280e69199f766b00adecb3cf8963fb34091d1fbcef0
-set -g STATIC_SHA db252eef9e0f22fb9a34e8ab7b185e3acea286f136a6e66c3d41f6e5499294c0
+umask 022
+set -q CDPATH; and set -e CDPATH
+set -q GREP_OPTIONS; and set -e GREP_OPTIONS
+
+set -g VERSION "7.312.0"
+set -g INSTALL_SHA d469d26f23fb3ffce50f728fc436a5e5ec4b854cb2c6f08749e33a5edc5d8e0a
+set -g VERIFY_SHA 76de80414cbd40ba6506913873e31fb9b66dd21c2d153b8ac2a8201d0f9c8605
+set -g STATIC_SHA b82e57294bd407cb3e7e6871449e7bb298e6b042ba07e0a1a90790ecdea812d3
 set -g ISO_REPO https://github.com/CachyOS/CachyOS-Live-ISO.git
-set -g ISO_COMMIT 6366e766ee7e4db6b537d4d20e2ae42d3caff747
+set -g ISO_COMMIT 8881bd4bea1f00efdfc27152e2ad44307de808df
 set -g SCRIPT_DIR (command realpath -- (status dirname)); or exit 1
 set -g BUILD_TMP ''
 set -g OUTPUT "$SCRIPT_DIR/cachyos-custom-iso"
@@ -34,17 +38,17 @@ if test (count $argv) -ne 0
 end
 if set -q _flag_help[1]
     printf '%s\n' "setup.fish v$VERSION — prepare a CachyOS GTR9 Pro ISO build tree" \
-        'Usage: fish setup.fish [--dry-run] [--replace | --force]' \
+        'Usage: fish --no-config setup.fish [--dry-run] [--replace | --force]' \
         '  --dry-run   Inspect prerequisites and preview the build without writing or cloning.' \
         '  --replace   Prepare a fresh tree, keep the existing tree as a sibling, then publish.' \
-        '  --force     Also allow a different source pin and skip the host verifier.' \
+        '  --force     Implies --replace; allow unpinned sources and skip the host verifier.' \
         '  -h, --help  Show help.  -v, --version  Print the bundle version.' \
         'RY_INSTALL_PATH and RY_VERIFY_PATH select the upstream scripts explicitly.' \
-        'Without overrides, search ~/src, ~, and checkouts alongside this bundle.'
+        'Without overrides, search ~/src, ~, and checkouts alongside this bundle.'; or exit 1
     exit 0
 end
 if set -q _flag_version[1]
-    echo "setup.fish v$VERSION"
+    printf 'setup.fish v%s\n' "$VERSION"; or exit 1
     exit 0
 end
 if test (id -u) -eq 0
@@ -82,9 +86,30 @@ function digest --argument-names path
 end
 
 function script_version --argument-names path
-    set -l versions (command sed -nE 's/^set -g VERSION "([0-9]+\.[0-9]+\.[0-9]+)"([;[:space:]].*)?$/\1/p' "$path"); or return 1
-    test (count $versions) -eq 1; or begin; fail "Cannot identify one upstream VERSION in $path"; return 1; end
+    set -l versions (command awk '
+        { line = $0; sub(/#.*/, "", line) }
+        match(line, /(^|[;[:space:]])set -g (--[[:space:]]+)?VERSION "[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._-]+)?"([;[:space:]]|$)/) {
+            s = substr(line, RSTART, RLENGTH)
+            sub(/^[^"]*"/, "", s); sub(/".*$/, "", s)
+            print s; ++found
+        }
+        END { if (found != 1) exit 1 }
+    ' "$path")
+    or begin; fail "Cannot identify one upstream VERSION in $path"; return 1; end
     echo "$versions"
+end
+
+function managed_count --argument-names path
+    command awk '
+        { line = $0; sub(/#.*/, "", line) }
+        match(line, /(^|[;[:space:]])set -g (--[[:space:]]+)?_RY_MANAGED_FILE_COUNT [0-9]+([;[:space:]]|$)/) {
+            s = substr(line, RSTART, RLENGTH)
+            sub(/^.*_RY_MANAGED_FILE_COUNT[[:space:]]+/, "", s)
+            sub(/[^0-9].*$/, "", s)
+            print s; ++found
+        }
+        END { if (found != 1) exit 1 }
+    ' "$path"
 end
 
 # Parse only literal space-separated words, optionally double-quoted, with
@@ -143,7 +168,7 @@ function load_pair
     end
     set -l total (count $SYSTEM_DESTINATIONS $USER_DESTINATIONS)
     for path in "$RY_INSTALL" "$RY_VERIFY"
-        set -l declared (command sed -nE 's/.*set -g _RY_MANAGED_FILE_COUNT ([0-9]+)([;[:space:]].*)?$/\1/p' "$path")
+        set -l declared (managed_count "$path")
         if test (count $declared) -ne 1; or test "$declared" != "$total"
             fail "$path managed count does not match the $total destinations"; return 1
         end
@@ -191,12 +216,18 @@ function load_pair
 end
 
 function copy_into_tree --argument-names src dst
+    if test -L "$src"
+        fail "Managed source became a symlink: $src"; return 1
+    end
     command mkdir -p -- (dirname -- "$dst"); or return 1
     # Open the destination as the invoking user even if the ESP requires sudo.
     if not command cat -- "$src" > "$dst" 2>/dev/null
-        sudo cat -- "$src" > "$dst"; or begin; fail "Cannot stage $src"; return 1; end
+        if command -q sudo; and command sudo -n test -L "$src" 2>/dev/null
+            command rm -f -- "$dst"; fail "Managed source became a symlink: $src"; return 1
+        end
+        command sudo cat -- "$src" > "$dst"; or begin; command rm -f -- "$dst"; fail "Cannot stage $src"; return 1; end
     end
-    test -s "$dst"; or begin; fail "Empty payload file: $src"; return 1; end
+    test -s "$dst"; or begin; command rm -f -- "$dst"; fail "Empty payload file: $src"; return 1; end
 end
 
 function write_payload --argument-names payload
@@ -214,15 +245,12 @@ function write_payload --argument-names payload
     if test (digest "$payload/ry-install.fish") != "$INSTALL_HASH"; or test (digest "$payload/ry-verify.fish") != "$VERIFY_HASH"
         fail 'An upstream script changed while staging'; return 1
     end
-    set -l previous_dir "$PWD"
-    cd "$payload"; or return 1
-    chmod 0755 -- $EXEC_PAYLOAD; or return 1
-    printf '%s\n' $SYSTEM_PATHS > system.paths; or return 1
-    printf '%s\n' $USER_PATHS > user.paths; or return 1
+    printf '%s\n' $SYSTEM_PATHS > "$payload/system.paths"; or return 1
+    printf '%s\n' $USER_PATHS > "$payload/user.paths"; or return 1
     printf '%s\n' "# generated by setup.fish $VERSION" \
         "RY_VERSION='$INSTALL_VERSION'" "RY_STAGED_COUNT='"(count $SYSTEM_PATHS)"'" "RY_USER_COUNT='"(count $USER_PATHS)"'" \
         "RY_COUNTRY='$COUNTRY'" "RY_KERNEL_PARAMS='$KERNEL_PARAMS'" "RY_MASK='$MASK'" "RY_ENABLE='$EXPECTED_SERVICES'" \
-        "RY_PKGS_ADD='$PKGS_ADD'" "RY_PKGS_DEL='$PKGS_DEL'" "RY_VULKAN_PKGS='$EXPECTED_VULKAN_PKGS'" > profile.env; or return 1
+        "RY_PKGS_ADD='$PKGS_ADD'" "RY_PKGS_DEL='$PKGS_DEL'" "RY_VULKAN_PKGS='$EXPECTED_VULKAN_PKGS'" > "$payload/profile.env"; or return 1
     set -l configs
     for path in $SYSTEM_PATHS
         set -a configs "system$path"
@@ -235,16 +263,17 @@ function write_payload --argument-names payload
     set -lx LC_ALL C
     set configs (printf '%s\n' $configs | command sort)
     if test "$INSTALL_HASH" = "$INSTALL_SHA"; and test "$VERIFY_HASH" = "$VERIFY_SHA"
-        set -l records (command sha256sum -- $configs); or return 1
+        set -l records (command env -C "$payload" sha256sum -- $configs); or return 1
         set -l aggregate (printf '%s\n' $records | command sha256sum)
         if test (string split -f1 ' ' -- "$aggregate") != "$STATIC_SHA"
             fail 'Staged profile content differs from the pinned upstream generators. Reapply ry-install and check the build host.'; return 1
         end
     end
     set -l files $BUNDLE_FILES ry-install.fish ry-verify.fish system.paths user.paths profile.env $configs
-    command sha256sum -- $files > payload.sha256; or return 1
-    command sha256sum --strict --check --status payload.sha256; or return 1
-    cd "$previous_dir"
+    command env -C "$payload" sha256sum -- $files > "$payload/payload.sha256"; or return 1
+    command env -C "$payload" chmod 0644 -- shellprocess-ry-install.conf system.paths user.paths profile.env payload.sha256 $configs; or return 1
+    command env -C "$payload" chmod 0755 -- $EXEC_PAYLOAD; or return 1
+    command env -C "$payload" sha256sum --strict --check --status payload.sha256; or return 1
 end
 
 function patch_iso --argument-names base
@@ -253,16 +282,22 @@ function patch_iso --argument-names base
     if not test -f "$pkgfile"; and test -f "$arch/packages.x86_64"
         set pkgfile "$arch/packages.x86_64"
     end
+    if not test -f "$pkgfile"; or test -L "$pkgfile"
+        fail "Expected desktop package list not found in $arch"; return 1
+    end
     # Preserve upstream ordering, blank lines and comments. Match literal names.
     command awk -v add="$PKGS_ADD $EXPECTED_VULKAN_PKGS" -v del="$PKGS_DEL" '
-        BEGIN { n=split(add,a); for (i in a) want[a[i]]=1; split(del,d); for (i in d) drop[d[i]]=1 }
+        BEGIN { n=split(add,a); split(del,d); for (i in d) drop[d[i]]=1 }
         { key=$0; sub(/[[:space:]]*#.*/, "", key); gsub(/^[[:space:]]+|[[:space:]]+$/, "", key)
           if (key in drop) print "#" $0; else {print; seen[key]=1} }
         END { for (i=1;i<=n;i++) if (!seen[a[i]]++) print a[i] }
-    ' "$pkgfile" > "$pkgfile.ry-tmp"; or return 1
+    ' "$pkgfile" > "$pkgfile.ry-tmp"; or begin; fail "Cannot patch package list in $pkgfile"; return 1; end
     command mv -T -- "$pkgfile.ry-tmp" "$pkgfile"; or return 1
 
     set -l profile "$arch/profiledef.sh"
+    if not test -f "$profile"; or test -L "$profile"
+        fail "Missing or linked $profile"; return 1
+    end
     command awk -v files="$EXEC_PAYLOAD" -v stage="/$STAGE_REL" '
         /^[[:space:]]*file_permissions=\([[:space:]]*$/ { inside=1; ++arrays }
         inside && /^[[:space:]]*\)[[:space:]]*$/ {
@@ -274,6 +309,9 @@ function patch_iso --argument-names base
     command mv -T -- "$profile.ry-tmp" "$profile"; or return 1
 
     set -l launcher "$arch/airootfs/usr/local/bin/calamares-online.sh"
+    if not test -f "$launcher"; or test -L "$launcher"
+        fail "Missing or linked $launcher"; return 1
+    end
     command awk -v stage="/$STAGE_REL" '
         /^[[:space:]]*sudo cp .*settings.*[[:space:]]+\/etc\/calamares\/settings[.]conf[[:space:]]*$/ {
             print $0 " || exit 1"; ++copies; next
@@ -311,11 +349,15 @@ function prepare
         if test -f "$path"
             continue
         end
-        if command -q sudo; and command sudo test -f "$path" 2>/dev/null
-            if command sudo test -L "$path"
+        if command -q sudo; and command sudo -n test -f "$path" 2>/dev/null
+            if command sudo -n test -L "$path" 2>/dev/null
                 fail "Managed file is a symlink: $path"; return 1
             end
             continue
+        end
+        set -l parent (dirname -- "$path")
+        if not test -x "$parent"; and begin; not command -q sudo; or not command sudo -n true 2>/dev/null; end
+            fail "Cannot inspect $path without cached sudo credentials. Run 'sudo -v' first, or deploy ry-install if missing."; return 1
         end
         fail "Missing or inaccessible managed host file: $path. Deploy ry-install before preparing the ISO."; return 1
     end
@@ -323,7 +365,7 @@ function prepare
         if test "$FORCE" -eq 1
             info 'Dry run: --force would skip the host verifier.'
         else
-            info "Dry run: would run fish $RY_VERIFY --verify."
+            info "Dry run: would run fish --no-config $RY_VERIFY --verify."
         end
         info "Would clone $ISO_REPO at $ISO_COMMIT, stage the profile, and patch desktop packages, permissions and the launcher."
         info "Would publish the prepared tree at $OUTPUT."
@@ -332,7 +374,7 @@ function prepare
     if test "$FORCE" -eq 1
         info 'WARNING: --force skips the build-host verifier.'
     else
-        command fish "$RY_VERIFY" --verify
+        command fish --no-config "$RY_VERIFY" --verify
         set -l result $status
         if test $result -ne 0
             fail "ry-verify --verify exited $result. Resolve the reported findings before building."; return 1
@@ -367,12 +409,32 @@ function prepare
 end
 
 # An advisory lock on the bundle directory lasts for this invocation. Dry runs
-# never create a file. A failed clone or patch leaves the published tree intact.
+# never create a file. Signal handlers sweep BUILD_TMP because Fish skips
+# fish_exit on an unhandled SIGTERM or SIGHUP (deferred until foreground child exit).
 function cleanup --on-event fish_exit
     if set -q BUILD_TMP; and test -n "$BUILD_TMP"
-        command rm -rf --one-file-system -- "$BUILD_TMP"
+        set -l tmp "$BUILD_TMP"
+        set -g BUILD_TMP ''
+        command rm -rf --one-file-system -- "$tmp"
     end
 end
+
+function handle_signal --on-signal INT --on-signal TERM --on-signal HUP
+    set -l sig (string replace -r '^SIG' '' -- "$argv[1]")
+    set -l code 130
+    switch "$sig"
+        case HUP; set code 129
+        case INT; set code 130
+        case TERM; set code 143
+    end
+    cleanup
+    fail "Interrupted by SIG$sig; temporary build tree removed."
+    # Fish swallows exit codes inside --on-signal handlers; re-raise 128+N via sh.
+    string match -qr '^[A-Z]+$' -- "$sig"; and exec /bin/sh -c "kill -$sig \$\$ 2>/dev/null; exit $code"
+    functions -e handle_signal cleanup 2>/dev/null
+    exit $code
+end
+
 if test "$DRY_RUN" -eq 1
     prepare
     exit $status

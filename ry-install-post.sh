@@ -1,11 +1,28 @@
 #!/bin/bash
-# Apply the 7.309.0 profile inside the mounted Calamares target.
+# Apply the 7.312.0 profile inside the mounted Calamares target.
 set -Eeuo pipefail
 export LC_ALL=C
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/bin
+unset SYSTEMD_ESP_PATH SYSTEMD_XBOOTLDR_PATH SYSTEMD_RELAX_ESP_CHECKS SYSTEMD_RELAX_XBOOTLDR_CHECKS
 umask 022
 
+(( EUID == 0 )) || { printf '[ry-install-post] FAIL: must run as root\n' >&2; exit 1; }
+cd /
+
 LOG=/var/log/ry-install-post.log
-exec > >(tee -a "$LOG") 2> >(tee -a "$LOG" >&2)
+[[ $(realpath -m -- "$LOG") == "$LOG" ]] || { printf '[ry-install-post] FAIL: linked log path %s\n' "$LOG" >&2; exit 1; }
+install -d -m 0755 -- /var/log
+if [[ -e $LOG || -L $LOG ]]; then
+    if [[ ! -f $LOG || -L $LOG || $(stat -c '%u:%g:%h' -- "$LOG") != 0:0:1 || -n $(find "$LOG" -maxdepth 0 -perm /022 -print) ]]; then
+        printf '[ry-install-post] FAIL: unsafe existing log %s\n' "$LOG" >&2
+        exit 1
+    fi
+fi
+exec 3>&1 4>&2
+exec > >(tee -a "$LOG" >&3)
+tee_out_pid=$!
+exec 2> >(tee -a "$LOG" >&4)
+tee_err_pid=$!
 log()  { printf '[ry-install-post] %s\n' "$*"; }
 warn() { printf '[ry-install-post] WARN: %s\n' "$*" >&2; }
 die()  { printf '[ry-install-post] FAIL: %s\n' "$*" >&2; exit 1; }
@@ -53,7 +70,18 @@ if [[ -f /etc/kernel/cmdline ]] && grep -Eq '(^|[[:space:]])(rd\.(luks|lvm|md|dm
     die "target cmdline needs storage options omitted by the profile"
 fi
 selector_uuid() {
-    local selector=$1 device
+    local selector=$1 key val device
+    if [[ ( $selector == \"*\" && ${#selector} -ge 2 ) || ( $selector == \'*\' && ${#selector} -ge 2 ) ]]; then
+        selector=${selector:1:${#selector}-2}
+    fi
+    if [[ $selector == *=* ]]; then
+        key=${selector%%=*}
+        val=${selector#*=}
+        if [[ ( $val == \"*\" && ${#val} -ge 2 ) || ( $val == \'*\' && ${#val} -ge 2 ) ]]; then
+            val=${val:1:${#val}-2}
+        fi
+        selector="$key=$val"
+    fi
     case "$selector" in
         UUID=*) printf '%s\n' "${selector#UUID=}"; return ;;
         PARTUUID=*|LABEL=*|PARTLABEL=*) device=$(findfs "$selector") || return 1 ;;
@@ -66,6 +94,7 @@ fstab_uuid=$(selector_uuid "$root_spec") || die "cannot resolve target fstab roo
 uuid=${RY_ROOT_UUID:-$fstab_uuid}
 [[ $uuid =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] || die "cannot resolve a valid target filesystem UUID"
 [[ ${fstab_uuid,,} == "${uuid,,}" ]] || die "target mount UUID and fstab disagree"
+uuid=${uuid,,}
 # The caller checked the target mountpoints outside the chroot. Recheck the
 # actual filesystem here; writes into an unmounted /boot would disappear.
 [[ $(stat -f -c %T /boot) == msdos ]] || die "/boot is not the mounted FAT ESP"
@@ -90,6 +119,9 @@ cleanup() {
     fi
     [[ -z $snapshot ]] || rm -rf -- "$snapshot"
     rm -rf -- "$work"
+    exec 1>&3 2>&4 3>&- 4>&-
+    [[ -z ${tee_out_pid:-} ]] || wait "$tee_out_pid" 2>/dev/null || true
+    [[ -z ${tee_err_pid:-} ]] || wait "$tee_err_pid" 2>/dev/null || true
     return "$status"
 }
 trap cleanup EXIT
@@ -207,6 +239,9 @@ sync -- "${BACKUPS%/*}"
 rollback_armed=true
 deploy "$SYSDIR$mki" "$mki"
 if [[ -f $recovery/archiso.before ]]; then rm -- "$archiso"; fi
+# sdboot-manage kernel hooks require /boot/loader/entries to exist beforehand.
+[[ ! -L /boot/loader && ! -L /boot/loader/entries ]] || die "symlink under /boot/loader"
+mkdir -p -- /boot/loader/entries
 
 # pacman can return zero after a post-transaction hook fails. A mirror error
 # alone is recoverable when pacman successfully retrieved the file elsewhere.
@@ -221,15 +256,20 @@ pacman_tx() {
 }
 log "Updating the target's packages"
 pacman -Qq > "$work/packages"
-targets=("${add[@]}")
-for pkg in "${vulkan[@]}"; do
+# Name only missing packages during -Syu so IgnorePkg and newer local builds hold.
+targets=()
+for pkg in "${add[@]}" "${vulkan[@]}"; do
     if ! grep -Fxq -- "$pkg" "$work/packages"; then targets+=("$pkg"); fi
 done
 upgraded=false
 for action in -Syu -Syyu; do
-    if pacman_tx "$action" --needed --noconfirm -- "${targets[@]}"; then upgraded=true; break; fi
+    if (( ${#targets[@]} )); then
+        if pacman_tx "$action" --needed --noconfirm -- "${targets[@]}"; then upgraded=true; break; fi
+    else
+        if pacman_tx "$action" --needed --noconfirm; then upgraded=true; break; fi
+    fi
     [[ ! -e /var/lib/pacman/db.lck ]] || die "database locked after the system upgrade failed"
-    if grep -Eq '^:: .* and .* are in conflict|^error: unresolvable package conflicts detected' "$work/pacman.log"; then
+    if (( ${#targets[@]} )) && grep -Eq '^:: .* and .* are in conflict|^error: unresolvable package conflicts detected' "$work/pacman.log"; then
         # Upgrade independently before a targeted swap. The conflict-removal
         # answer is never applied to the unrestricted full-system upgrade.
         if pacman_tx "$action" --needed --noconfirm; then upgraded=true; break; fi
@@ -330,10 +370,11 @@ for op in mask enable; do
 done
 
 log "Rebuilding the verified target boot configuration"
-mkinitcpio -P || die "mkinitcpio failed"
-sdboot-manage --esp-path=/boot gen || die "boot entry generation failed"
+mkdir -p -- /boot/loader/entries
+timeout --signal=INT --kill-after=60 1800 mkinitcpio -P || die "mkinitcpio failed"
+timeout --signal=INT --kill-after=60 600 env LC_ALL=C.UTF-8 sdboot-manage --esp-path=/boot gen || die "boot entry generation failed"
 # Calamares manages the firmware boot order. Update only this target ESP.
-bootctl --esp-path=/boot --no-variables --graceful update || die "systemd-boot binary refresh failed"
+timeout --signal=INT --kill-after=60 300 bootctl --esp-path=/boot --no-variables --graceful update || die "systemd-boot binary refresh failed"
 shopt -s nullglob
 kernels=(/boot/vmlinuz-*)
 initramfs=(/boot/initramfs-*.img)
@@ -347,52 +388,135 @@ check_entry_image() {
     canonical=$(realpath -e -- "/boot/${image#/}") || die "missing image in $entry: $image"
     [[ $canonical == /boot/* && -f $canonical && -s $canonical ]] || die "invalid image in $entry: $image"
 }
+systemd_ver=$(bootctl --version 2>/dev/null | awk 'NR==1 && match($0, /[0-9]+/) { print substr($0, RSTART, RLENGTH) }' || true)
+allow_sq=0
+[[ $systemd_ver =~ ^[0-9]+$ ]] && (( systemd_ver >= 260 )) && allow_sq=1
+# Parse each entry identically to systemd-boot and ry-verify (_vsb_entry_read).
+bls_parse_entry() {
+    awk -v Q="$allow_sq" '
+        BEGIN { RS = "\0"; t = "none" }
+        NR == 1 {
+            n = split($0, L, /[\r\n]/)
+            for (i = 1; i <= n; i++) {
+                s = L[i]
+                gsub(/^[ \t]+|[ \t]+$/, "", s)
+                if (s ~ /^#/ || !match(s, /[ \t]+/)) continue
+                k = substr(s, 1, RSTART - 1)
+                v = substr(s, RSTART + RLENGTH)
+                c = substr(v, 1, 1)
+                if (length(v) >= 2 && (c == "\"" || (Q && c == "\047")) && c == substr(v, length(v)))
+                    v = substr(v, 2, length(v) - 2)
+                if (k == "architecture" && tolower(v) != "x64") { t = "foreign"; break }
+                if (k ~ /^(linux|uki|uki-url|efi)$/) {
+                    if (t != "none" && t != k) { t = "mixed"; break }
+                    t = k
+                }
+                if (k ~ /^(linux|initrd|options)$/) print k " " v
+            }
+        }
+        END { print "type " t }
+    ' "$1"
+}
 linux_entries=0
 read -ra profile_options <<< "$RY_KERNEL_PARAMS"
 declare -A native=()
+declare -A native_lc=()
+declare -A verified_native=()
 for pkgfile in /usr/lib/modules/*/pkgbase; do
     [[ -s $pkgfile ]] || continue
-    pkgbase=$(cat -- "$pkgfile")
+    pkgbase=""
+    IFS= read -r pkgbase < "$pkgfile" || [[ -n $pkgbase ]] || continue
+    pkgbase=${pkgbase%$'\r'}
     [[ $pkgbase =~ ^[a-zA-Z0-9@._+-]+$ ]] || die "invalid kernel package name in $pkgfile"
+    # kernel-modules-hook retains a removed kernel's module tree until reboot.
+    grep -Fxq -- "$pkgbase" "$work/packages" || continue
     native[$pkgbase]=1
+    native_lc[${pkgbase,,}]=$pkgbase
 done
 shopt -s nocaseglob
 for entry in /boot/loader/entries/*.conf; do
-    [[ ${entry##*/} != [aA][uU][tT][oO]-* && -f $entry ]] || continue
-    kernel=$(awk '$1=="linux" { sub(/^[[:space:]]*linux[[:space:]]+/,""); sub(/[[:space:]]+$/,""); value=$0 } END { print value }' "$entry")
-    [[ -n $kernel ]] || continue
+    name=${entry##*/}
+    [[ $name != .* && $name != [aA][uU][tT][oO]-* && -f $entry ]] || continue
+    mapfile -t parsed < <(bls_parse_entry "$entry")
+    (( ${#parsed[@]} )) || die "could not parse boot entry: $entry"
+    entry_type=${parsed[-1]#type }
+    [[ $entry_type != none && $entry_type != mixed ]] || die "malformed or empty boot entry dropped by systemd-boot: $entry"
+    [[ $entry_type == linux ]] || continue
+    kernel=""
+    initrds=()
+    options=""
+    for (( idx = 0; idx < ${#parsed[@]} - 1; idx++ )); do
+        line=${parsed[idx]}
+        key=${line%% *}
+        val=${line#* }
+        case "$key" in
+            linux)   kernel=$val ;;
+            initrd)  initrds+=("$val") ;;
+            options) options=${options:+$options }$val ;;
+        esac
+    done
+    [[ -n $kernel ]] || die "empty linux path in $entry"
     check_entry_image "$entry" "$kernel"
-    awk '$1=="initrd" { sub(/^[[:space:]]*initrd[[:space:]]+/,""); sub(/[[:space:]]+$/,""); print }' "$entry" > "$work/initrds"
-    [[ -s $work/initrds ]] || die "no initrd listed in $entry"
-    while IFS= read -r image; do check_entry_image "$entry" "$image"; done < "$work/initrds"
-    base=${entry##*/}
-    base=${base%.conf}
-    base=${base%-fallback}
-    # A manager-generated native entry is named for the installed pkgbase.
-    # Foreign Linux entries may use an independent root and kernel options.
-    [[ -n ${native[$base]+x} ]] || continue
-    [[ ${kernel#/} == "vmlinuz-$base" ]] || die "incorrect native kernel for $entry: $kernel"
-    # BLS combines repeated options lines. systemd-boot-manager 23 also
-    # appends LINUX_OPTIONS, so duplicate complete tokens are valid.
-    options=$(awk '$1=="options" { for(i=2; i<=NF; i++) printf "%s ", $i }' "$entry")
+    (( ${#initrds[@]} )) || die "no initrd listed in $entry"
+    for image in "${initrds[@]}"; do
+        [[ -n $image ]] || die "empty initrd path in $entry"
+        check_entry_image "$entry" "$image"
+    done
+    base=$name
+    [[ ${base,,} == *.conf ]] && base=${base:0:${#base}-5}
+    is_fallback=false
+    if [[ ${base,,} == *-fallback ]]; then
+        is_fallback=true
+        base=${base:0:${#base}-9}
+    fi
+    # A manager-generated native entry is named for the installed pkgbase
+    # (FAT32 ESP filenames may appear uppercase). Foreign Linux entries may use
+    # an independent root and kernel options.
+    pkgbase=${native_lc[${base,,}]:-}
+    [[ -n $pkgbase ]] || continue
+    kernel_rel=${kernel#/}
+    [[ ${kernel_rel,,} == "vmlinuz-${pkgbase,,}" ]] || die "incorrect native kernel for $entry: $kernel"
+    # BLS combines repeated options lines. systemd-boot-manager 23-26+ also
+    # appends LINUX_OPTIONS, so duplicate complete tokens are valid as long as
+    # no later token overrides a profile key.
     read -ra words <<< "$options"
-    root_seen=false
+    last_root=""
     access=""
     for word in "${words[@]}"; do
         case "$word" in
-            root=*) selected=$(selector_uuid "${word#root=}") || die "unresolved root in $entry: $word"
-                    [[ ${selected,,} == "${uuid,,}" ]] || die "wrong root in $entry: $word"
-                    root_seen=true ;;
-            ro|rw) access=$word ;;
+            root=*) last_root=$word ;;
+            ro|rw)  access=$word ;;
         esac
     done
-    [[ $root_seen == true && $access == rw ]] || die "$entry must select the target root and mount it rw"
-    [[ $entry == *-fallback.conf ]] && continue
+    [[ -n $last_root && $access == rw ]] || die "$entry must select the target root and mount it rw"
+    selected=$(selector_uuid "${last_root#root=}") || die "unresolved root in $entry: $last_root"
+    [[ ${selected,,} == "$uuid" ]] || die "wrong root in $entry: $last_root"
+    [[ $is_fallback == true ]] && continue
     for token in "${profile_options[@]}"; do
-        [[ " $options" == *" $token "* ]] || die "$entry lacks kernel option $token"
+        key=${token%%=*}
+        last_match=""
+        for word in "${words[@]}"; do
+            if [[ $token == *=* ]]; then
+                [[ $word == "$key" || $word == "$key="* ]] && last_match=$word
+            else
+                [[ $word == "$token" || $word == "$token="* ]] && last_match=$word
+            fi
+        done
+        [[ -n $last_match ]] || die "$entry lacks kernel option $token"
+        [[ $last_match == "$token" ]] || die "$entry overrides kernel option $token with $last_match"
     done
+    verified_native[$pkgbase]=1
     linux_entries=$((linux_entries + 1))
 done
-(( linux_entries )) || die "no valid native non-fallback Linux boot entry was generated"
+shopt -u nocaseglob nullglob
+required_native=0
+for pkgbase in "${!native[@]}"; do
+    [[ $pkgbase == linux-cachyos-eac ]] && continue
+    if [[ -f /etc/mkinitcpio.d/$pkgbase.preset ]] && grep -Eq '^[[:space:]]*[[:alnum:]_]+_(uki|efi_image)=' "/etc/mkinitcpio.d/$pkgbase.preset"; then
+        continue
+    fi
+    required_native=$((required_native + 1))
+    [[ -n ${verified_native[$pkgbase]+x} ]] || die "installed kernel $pkgbase lacks a valid non-fallback boot entry"
+done
+(( required_native == 0 && ${#native[@]} > 0 )) || (( linux_entries > 0 )) || die "no valid native non-fallback Linux boot entry was generated"
 log "Verified $linux_entries non-fallback Linux boot entry/entries. After reboot run ry-verify.fish --verify as the installed user."
-

@@ -1,69 +1,88 @@
-# Custom CachyOS ISO for the Beelink GTR9 Pro
+# cachyos-gtr9-iso
 
-**Profile version 7.309.0.** This bundle prepares a CachyOS desktop ISO build tree from an already-configured GTR9 Pro. The resulting ISO uses Calamares to install the profile on the target. It includes the installer and verifier in `/usr/local/bin` for use after the first boot. The eight project files are the build instructions, hooks and documentation. Setup reads the two upstream Fish scripts from local checkouts.
+**Version 7.312.0** · [Changelog](CHANGELOG.md) · [License](LICENSE)
 
-[Source revisions](#source-revisions) · [Prepare the tree](#prepare-the-tree) · [Build the iso](#build-the-iso) · [Test in a vm](#test-in-a-vm) · [Install](#install) · [Profile contents](#profile-contents) · [Verification](#verification) · [Troubleshooting](#troubleshooting) · [Change history](CHANGELOG.txt)
+`cachyos-gtr9-iso` prepares a custom CachyOS desktop ISO build tree from an already-configured Beelink GTR9 Pro (AMD Ryzen AI Max+ 395, Radeon 8060S `gfx1151`, Strix Halo). The resulting live image registers a Calamares `shellprocess` stage that deploys the full [ry-install](https://github.com/ryanmusante/ry-install) system and user profile onto the target during installation and installs `ry-install.fish` and [ry-verify.fish](https://github.com/ryanmusante/ry-verify) into `/usr/local/bin` for post-boot verification and maintenance.
 
-## Source revisions
+[Source Revisions](#source-revisions) · [Requirements](#requirements) · [Prepare the Tree](#prepare-the-tree) · [Build the ISO](#build-the-iso) · [Test in a VM](#test-in-a-vm) · [Install](#install) · [Profile Contents](#profile-contents) · [Verification](#verification) · [Troubleshooting](#troubleshooting)
 
-The two scripts declare the same version but have independent Git histories. The SHA-256 values below cover the raw bytes of each named script. The default setup checks both scripts before it stages host files.
+## Source Revisions
 
-| Upstream | Git commit | Script SHA-256 |
+`ry-install` and `ry-verify` share a lockstep profile version while maintaining independent Git histories. `setup.fish` verifies both raw script SHA-256 digests, checks declaration parity across all nine profile lists (`SYSTEM_DESTINATIONS`, `USER_DESTINATIONS`, `KERNEL_PARAMS`, `COUNTRY`, `PKGS_ADD`, `EXPECTED_VULKAN_PKGS`, `PKGS_DEL`, `MASK` and `EXPECTED_SERVICES`), and compares the 17 staged static files against an independent generator digest (`STATIC_SHA`) before publishing the ISO build tree.
+
+| Upstream Repository | Pinned Git Commit | Raw Script / Reference SHA-256 |
 |---|---|---|
-| [ry-install 7.309.0](https://github.com/ryanmusante/ry-install/tree/72389257f3cfd604e6fa9fac1d21f36bb1002561) | `72389257f3cfd604e6fa9fac1d21f36bb1002561` | `ca1bdb01cb95cdc6e3a73a4685d654ebc59bafeccc8f911b802eda0603469e35` |
-| [ry-verify 7.309.0](https://github.com/ryanmusante/ry-verify/tree/39caf4042bb16fd809f4f6ac4b010eb63b87f3b4) | `39caf4042bb16fd809f4f6ac4b010eb63b87f3b4` | `4c43caad0b008f7c55da5280e69199f766b00adecb3cf8963fb34091d1fbcef0` |
+| [ry-install 7.312.0](https://github.com/ryanmusante/ry-install/tree/82d7513c05cd9b9bd527f99461a3b078e2c1503b) | `82d7513c05cd9b9bd527f99461a3b078e2c1503b` | `d469d26f23fb3ffce50f728fc436a5e5ec4b854cb2c6f08749e33a5edc5d8e0a` |
+| [ry-verify 7.312.0](https://github.com/ryanmusante/ry-verify/tree/b179ac7684b4d2e9bcb17cbf57a0a9ba9d2a9359) | `b179ac7684b4d2e9bcb17cbf57a0a9ba9d2a9359` | `76de80414cbd40ba6506913873e31fb9b66dd21c2d153b8ac2a8201d0f9c8605` |
+| [CachyOS-Live-ISO](https://github.com/CachyOS/CachyOS-Live-ISO/tree/8881bd4bea1f00efdfc27152e2ad44307de808df) | `8881bd4bea1f00efdfc27152e2ad44307de808df` | 17-file `STATIC_SHA`: `b82e57294bd407cb3e7e6871449e7bb298e6b042ba07e0a1a90790ecdea812d3` |
 
-Setup also pins the CachyOS desktop ISO source to commit `6366e766ee7e4db6b537d4d20e2ae42d3caff747`. The installation also uses the packages and Calamares configuration served by CachyOS at install time. [CachyOS ISO source](https://github.com/CachyOS/CachyOS-Live-ISO/tree/6366e766ee7e4db6b537d4d20e2ae42d3caff747)
+Online installations pull live packages and `cachyos-calamares-next` settings from CachyOS mirrors at install time, then apply the pinned GTR9 Pro profile inside the target before unmounting.
 
-## Prepare the tree
+## Requirements
 
-Use a configured, rebooted GTR9 Pro running CachyOS. Log in to the desktop as the user whose three profile files will be staged. The upstream pair requires Fish 3.6 or later with its default regular-expression feature, GNU tools, systemd, pacman and sudo. Use a bundle directory whose path contains no spaces for the upstream ISO builder. Install build dependencies on a fully updated host. If a system update changed the kernel or the profile, reboot and verify the host first.
+| Scope | Requirement |
+|---|---|
+| Build host | Configured, rebooted GTR9 Pro running fully updated CachyOS, logged in as the regular desktop user whose three `~/.config` profile files are deployed. If a host update changed the kernel or profile, reboot and run `ry-verify.fish --verify` first. |
+| Build environment | `fish` 3.6 or newer (default `regex-easyesc`), GNU coreutils (`env -C`, `realpath`, `sha256sum`), `awk`, `sed`, `grep`, `find`, `flock`, `git`, `pacman`, `systemd` and `sudo`. Keep the bundle in a directory path containing **no spaces** (required by `buildiso.sh` / `mkarchiso`). |
+| ISO builder packages | `archiso`, `mkinitcpio-archiso`, `git`, `squashfs-tools` and `grub` (prefer an isolated build host or VM because upstream `util-iso.sh` can patch `/usr/bin/mkarchiso`). |
+| Target boot & ESP | UEFI boot mode, **systemd-boot**, and a dedicated FAT32 EFI System Partition (`PARTTYPE` `c12a7328-f81f-11d2-ba4b-00a0c93ec93b` or `0xef`) mounted directly at **`/boot`** (no `XBOOTLDR`). |
+| Target root storage | Plain **`ext4`** root filesystem on a local partition (recommended; receives `noatime,lazytime,commit=10` `fstab` tuning). A top-level Btrfs root (`FSROOT = /` set as the default subvolume) is also permitted without `ext4` `fstab` tuning, whereas Btrfs subvolume roots (`FSROOT != /`, including Calamares' default `@` Btrfs layout), ZFS and encrypted/mapped (`dm-crypt`, LVM, `md` RAID) roots are refused by both `ry-install-stage.sh` and `ry-install` 7.310.0+. |
 
-For fresh, separate source checkouts, run the following from Fish. If these repositories already exist, use the matching checkouts directly or choose fresh directories. The version and hash checks also work for copies downloaded without Git history.
+## Prepare the Tree
+
+> [!IMPORTANT]
+> Run `setup.fish` **as your normal desktop user**, never as `root`. Pre-cache credentials with `sudo -v` so `setup.fish` can inspect `/boot/loader/loader.conf` on a `0700` ESP via `sudo -n` and run `ry-verify.fish --verify`.
+
+Clone the pinned upstream repositories into `~/src` (or point `RY_INSTALL_PATH` and `RY_VERIFY_PATH` at existing checkouts; archive copies without `.git` directories also pass version and SHA-256 verification):
 
 ```fish
 mkdir -p ~/src
 git clone https://github.com/ryanmusante/ry-install.git ~/src/ry-install
 git clone https://github.com/ryanmusante/ry-verify.git ~/src/ry-verify
-git -C ~/src/ry-install switch --detach 72389257f3cfd604e6fa9fac1d21f36bb1002561
-git -C ~/src/ry-verify switch --detach 39caf4042bb16fd809f4f6ac4b010eb63b87f3b4
+git -C ~/src/ry-install switch --detach 82d7513c05cd9b9bd527f99461a3b078e2c1503b
+git -C ~/src/ry-verify switch --detach b179ac7684b4d2e9bcb17cbf57a0a9ba9d2a9359
 sha256sum ~/src/ry-install/ry-install.fish ~/src/ry-verify/ry-verify.fish
 ```
 
-Run setup **as your normal user** from the extracted bundle. The explicit paths below also work when the source trees and bundle are in different directories. Setup can discover standard `~/src` checkouts, older `~/ry-install` and `~/ry-verify` layouts, and copies adjacent to the bundle.
+Preview the source checks without modifying disk state (`./setup.fish` uses `#!/usr/bin/env -S fish --no-config` to isolate user shell configuration):
 
 ```fish
 set -gx RY_INSTALL_PATH ~/src/ry-install/ry-install.fish
 set -gx RY_VERIFY_PATH ~/src/ry-verify/ry-verify.fish
-fish setup.fish --version
+fish --no-config setup.fish --version
 sudo -v
-fish setup.fish --dry-run
+fish --no-config setup.fish --dry-run
 ```
 
-The preview reads the upstream declarations and probes source files. It can need sudo to inspect the mounted ESP. It skips the full verifier and leaves the build tree untouched. To prepare the tree, run the following from the same directory.
+Prepare the build tree in `./cachyos-custom-iso` (checked out on local branch `gtr9-pro`):
 
 ```fish
-fish setup.fish
+fish --no-config setup.fish
 ```
 
-A normal run invokes the upstream verifier on the build host. It must return zero. Review the warnings it prints because upstream returns zero for warning-only runs. Setup stages 14 system files and three home-relative files and generates `profile.env` from the declared profile. It creates `cachyos-custom-iso` next to `setup.fish`, with a local `gtr9-pro` branch. Use the normal rebuild option when `cachyos-custom-iso` already exists.
+Rebuild cleanly when `./cachyos-custom-iso` already exists:
 
 ```fish
-fish setup.fish --replace
+fish --no-config setup.fish --replace
 ```
 
-| Setup option | Behavior |
+### Setup Options and Exit Codes
+
+| Option / Exit Code | Behavior |
 |---|---|
-| No option | Requires a free output path, the audited pair and a successful host verification |
-| `--dry-run` | Previews preparation and source checks, with no generated build tree |
-| `--replace` | Prepares a new tree with the normal release checks and retains the previous output as `cachyos-custom-iso.previous.XXXXXXXX` with a generated suffix |
-| `--force` | Opts in to unpinned script bytes or versions and skips the host verifier. Installer and verifier versions and extracted declarations must still agree. Source-format and required-file checks also apply. An existing output is retained when replaced. |
-
-Setup prepares the replacement before publishing it. Keep the retained directory if it contains a previous ISO, build log or local edits. A new upstream profile version requires a review of its code and the target hooks before updating the release pins.
+| *(no flags)* | Requires an unused `./cachyos-custom-iso` destination, exact `7.312.0` script and static payload hashes, and `ry-verify.fish --verify` exiting `0` (review any printed `WARN` lines). |
+| `--dry-run` | Validates declarations, hashes and host file presence (via non-interactive `sudo -n` on `0700` `/boot`) without running the full verifier, acquiring the directory lock or cloning `CachyOS-Live-ISO`. |
+| `--replace` | Builds and verifies a fresh staging tree first, retains the previous tree at `cachyos-custom-iso.previous.XXXXXXXX`, and atomically publishes the replacement. |
+| `--force` | Permits unpinned upstream script versions or digests, skips the host verifier and implies `--replace`. Installer/verifier declaration parity, path safety and per-file checksums remain enforced (`STATIC_SHA` still applies whenever the pinned scripts are selected). |
+| `-h`, `--help` / `-v`, `--version` | Prints usage or version to `stdout` and exits `0` (or `1` on a broken output stream). |
+| Exit `0` / `1` / `2` / `128+N` | `0`: completed · `1`: validation, verifier, staging, lock or output failure · `2`: invalid CLI arguments or root invocation of verifier · `129`/`130`/`143`: cleaned up temporary staging tree after `SIGHUP`/`SIGINT`/`SIGTERM`. |
 
 ## Build the ISO
 
-Install the CachyOS builder dependencies on the build host. A dedicated build installation or VM keeps changes to the host's ISO tooling isolated. The upstream builder regenerates its work directory and can edit the package-owned `/usr/bin/mkarchiso`. Its source also builds the local date into the ISO name. [Upstream build implementation](https://github.com/CachyOS/CachyOS-Live-ISO/blob/6366e766ee7e4db6b537d4d20e2ae42d3caff747/util-iso.sh)
+> [!WARNING]
+> Upstream [`util-iso.sh`](https://github.com/CachyOS/CachyOS-Live-ISO/blob/8881bd4bea1f00efdfc27152e2ad44307de808df/util-iso.sh) resets its `build/` work directory and can modify `/usr/bin/mkarchiso` on the host. Use a dedicated build machine or VM if you want host `archiso` files untouched.
+
+Install builder dependencies and inspect the patched checkout:
 
 ```fish
 sudo pacman -S --needed archiso mkinitcpio-archiso git squashfs-tools grub
@@ -74,7 +93,7 @@ git diff -- archiso
 grep -nF ry-calamares-register archiso/airootfs/usr/local/bin/calamares-online.sh
 ```
 
-The staged files are new files in the checkout. Check their expected paths and digests before building.
+Verify the staged payload inventory (`14` rows in `system.paths`, `3` in `user.paths`, `26` total entries in `payload.sha256`) and confirm the independent 17-file static reference digest (`b82e57294bd407cb3e7e6871449e7bb298e6b042ba07e0a1a90790ecdea812d3`):
 
 ```fish
 pushd archiso/airootfs/usr/local/share/ry-install
@@ -87,22 +106,15 @@ popd
 printf 'payload=%s\n' $payload_status
 ```
 
-Expect 14 entries in `system.paths`, three in `user.paths`, and `payload=0`. For the exact pinned pair, setup also compares the 17 static files with an independent reference generated from the upstream installer and verifier. The SHA-256 of the checksum records in C-locale filename order is `db252eef9e0f22fb9a34e8ab7b185e3acea286f136a6e66c3d41f6e5499294c0`. This catches a source file that changed after host verification. It applies even with `--force` when the selected scripts have the pinned hashes. An explicitly accepted, unpinned pair still undergoes declaration, path, inventory and per-file checksum checks. Its generated content has no pinned reference digest. The target-specific `/etc/kernel/cmdline` is generated after partitioning and is outside the static reference. The target stage verifies the full payload inventory and its per-file checksums again, both on the live medium and after copying to the target. From the build tree, capture the build log and both pipeline statuses. A zero from `tee` alone says only that the log was written.
+Run the ISO build and capture both pipeline exit statuses (`tee` alone exits `0` even when `buildiso.sh` fails):
 
 ```fish
-# DANGER: The upstream builder resets its build/ directory and can patch the host's mkarchiso.
 ./buildiso.sh -p desktop -v 2>&1 | tee build.log
 set build_status $pipestatus
 printf 'builder=%s log=%s\n' $build_status
 ```
 
-**Expected output for a successful pipeline**
-
-```text
-builder=0 log=0
-```
-
-The image and its SHA-256 file are in `out/desktop/`. The checksum contains a relative filename. Run the check from that directory.
+Expect `builder=0 log=0`. Verify that `mkarchiso` logged no permission errors and check the generated `.iso.sha256` digest inside `out/desktop/`:
 
 ```fish
 grep -nF 'Cannot change permissions' build.log
@@ -111,13 +123,13 @@ sha256sum -c -- *.iso.sha256
 popd
 ```
 
-The first command should produce no matches. The second should report `OK` for each ISO checked. Boot the artifact itself for the next test. Inspecting the source tree cannot verify the contents of its squashfs.
+Expect zero `grep` matches and `OK` from `sha256sum`. Always boot-test the built ISO image itself, as inspecting the git tree does not validate the packed SquashFS image.
 
 ## Test in a VM
 
-Release 7.309.0 was tested with an isolated build tree under Fish 3.6.0 and 4.0.2. The prepared overlay survived an XZ-compressed SquashFS round trip with all 26 payload checksums and five executable modes intact. A target fixture installed all 15 system files with a different root UUID from the builder, generated boot entries with the CachyOS boot manager, and verified persistent unit states with systemd. Separate tests exercised the three account files and their permissions. Package transactions, firmware access, FAT mount reporting, and creation of kernel/initramfs images were simulated. A complete ISO build, UEFI guest boot and physical GTR9 Pro install remain untested for this release.
+Release `7.312.0` was validated across a multi-pass audit inside an isolated CachyOS/Arch Linux container (`systemd 262.2-1-arch`, `systemd-boot-manager 26-1`) across Fish `3.6.0` and CachyOS Fish `4.10.0`, GNU Bash `5.2.15` and `5.3.20`, Dash `0.5.13.5`, ShellCheck `0.12.0` (`-S style`), `shfmt` `3.14.1`, `yamllint` `1.38.0`, and `squashfs-tools` `4.7.5`. Validation covered hostile caller `umask 077`, concurrent `flock` contention, `SIGTERM` temporary-tree cleanup without `$PWD` drift, non-interactive `sudo -n` ESP checks, an XZ SquashFS round trip preserving all 26 payload digests and five `0755` executables, idempotent Calamares `settings_online.conf` YAML registration, 300 synchronous `tee` log-drain stress runs, CRLF/quoted/FAT32-uppercase/foreign-arch BLS parsing, UKI/removed-kernel module filtering, and positive/negative multi-kernel chroot installations. A full live ISO image build, UEFI VM boot and physical GTR9 Pro installation remain operator-verified steps.
 
-Use a network-connected UEFI VM with a new virtual disk. The following example assumes KVM, a QEMU installation with a graphical display, Arch's `edk2-ovmf` package and **one** freshly built ISO in `out/desktop/`. It creates a dedicated directory for the test disk and writable firmware variables. Both survive guest reboots. [Arch firmware filenames](https://archlinux.org/packages/extra/any/edk2-ovmf/files/)
+Boot the generated ISO in a network-connected UEFI KVM guest using [Arch `edk2-ovmf` 4 MiB firmware images](https://archlinux.org/packages/extra/any/edk2-ovmf/files/):
 
 ```fish
 set iso (realpath out/desktop/*.iso)
@@ -131,65 +143,58 @@ qemu-system-x86_64 -enable-kvm -machine q35 -cpu host -smp 4 -m 8G \
     -nic user,model=virtio-net-pci -cdrom "$iso" -boot once=d
 ```
 
-Confirm that Calamares runs the profile step, completes, and the VM boots from its installed disk. A VM can exercise partitioning, package transactions, boot entries, hook registration and account ownership. GPU clocks, CPU power management, Wi-Fi and Bluetooth need the actual hardware. On an unmatched CPU, `ry-verify.fish --verify` warns and continues. Only the silent `--check` CPU gate needs `RY_INSTALL_SKIP_HARDWARE_CHECK=1` if you choose to exercise it there.
+A VM exercises partitioning, Calamares hook registration, chroot package transactions, BLS boot-entry generation and `0600` account file ownership. Hardware-specific checks (Strix Halo CPPC/`amd_pstate`, `gfx1151` DPM, MT7925 Wi-Fi 7 and Bluetooth) require the physical GTR9 Pro; on non-matching CPUs, `ry-verify.fish --verify` warns and continues while `--check` requires `RY_INSTALL_SKIP_HARDWARE_CHECK=1`.
 
 ## Install
 
-Boot the desktop ISO in UEFI mode and connect the live environment to the network. Choose **systemd-boot**, a separate FAT EFI System Partition with the EFI System partition type mounted at **`/boot`**, and a plain ext4 root for the GTR9 Pro profile. The verifier expects the ESP itself at `/boot` and discovers Boot Loader Specification entries there. The supplied initramfs hook list and kernel command line target this layout. Encrypted, stacked-volume and explicit root-subvolume layouts can require additional hooks or kernel parameters. Use the plain ext4 layout shown here. Review the selected device and partition changes in the Calamares confirmation screen before applying them.
+> [!IMPORTANT]
+> Boot in UEFI mode with network connectivity. In Calamares, select **systemd-boot**, mount a separate FAT32 EFI System Partition directly at **`/boot`**, and format `/` as plain **`ext4`** (avoid Calamares' default `@` Btrfs subvolume layout, which `ry-install` 7.310.0+ refuses). Review the partition summary carefully before confirming.
 
-| Phase | What happens |
+| Installation Phase | Execution Details |
 |---|---|
-| Live launcher | Installs the current Calamares packages and copies the online settings to `/etc/calamares/settings.conf`. The custom registration runs before Calamares starts. |
-| Installer registration | Adds the `ry-install` shellprocess instance and places `shellprocess@ry-install` before `umount`. The UI displays **Applying the GTR9 Pro profile...** |
-| Target mount | Calamares supplies the mounted target and the new account. The live stage checks the mount layout and payload integrity. It copies the payload from `/usr/local/share/ry-install`, resolves the target root UUID and invokes the post-install hook in the chroot. |
-| Target system | The hook applies the staged system files, target-specific kernel command line, package selections, unit configuration and ext4 mount options. It rebuilds the initramfs and systemd-boot entries. |
-| Target account | The three home-relative files belong to the selected account and use mode `0600`. The installer and verifier are available in `/usr/local/bin`. |
-| First boot | The new kernel, system services and desktop session load their configuration. Run the verifier after logging in as the installed account. |
+| 1. Live launcher | `calamares-online.sh` refreshes Calamares packages, copies `settings_online.conf` to `/etc/calamares/settings.conf`, and runs `ry-calamares-register.sh` before starting Calamares. |
+| 2. Module registration | `ry-calamares-register.sh` installs `shellprocess-ry-install.conf` (`dontChroot: true`, `timeout: 0`) and inserts `shellprocess@ry-install` immediately before `umount` (**Applying the GTR9 Pro profile...**). |
+| 3. Live stage (`ry-install-stage.sh`) | Validates target `/` and `/boot` mounts, storage topology, target username and all 26 payload SHA-256 digests; copies `/usr/local/share/ry-install` to the target; installs binaries in `/usr/local/bin`; and enters `chroot`. |
+| 4. Target chroot (`ry-install-post.sh`) | Scrubs `SYSTEMD_ESP_PATH` overrides, snapshots pre-upgrade initramfs files, runs `pacman -Syu` with missing profile/RADV targets, deploys 15 system files, rewrites `ext4` `fstab` options, removes conflicting packages, configures units, rebuilds initramfs and `systemd-boot`-parsed BLS entries, and drains `tee` logs synchronously before exit. |
+| 5. Account & recovery files | `ry-install-stage.sh` writes the three `~/.config` files at `0600` under the target user's UID/GID (verifying non-writable parent directories) and publishes boot/`fstab` baseline backups into `~/ry-install/backups/` (`0700`). |
+| 6. First boot | Kernel command line, systemd units and user-session drop-ins take effect on reboot. Log in as the desktop user and run `/usr/local/bin/ry-verify.fish --verify`. |
 
-The online target is assembled from packages. Setup adds the 18 profile packages and two Vulkan drivers to the live ISO package list and excludes the nine conflicting packages. The Calamares hook has its own target-side package transaction. The upstream Fish scripts use the logged-in user's home, sudo and runtime state. The ISO hooks therefore perform the offline work and leave live-session verification for the first boot. The combined stage and chroot log is at `/var/log/ry-install-post.log` on the installed root.
+### Transaction Safety and Recovery Records
 
-### Target transaction and recovery copies
+- **Package & Initramfs Checkpointing:** Each `pacman` call runs under a two-hour `SIGINT` timeout (+10-minute kill grace) and scans output for hook or scriptlet errors, while `mkinitcpio`, `sdboot-manage` and `bootctl` run under explicit `SIGINT` ceilings. Pre-transaction `/etc/mkinitcpio.conf` and `/etc/mkinitcpio.conf.d/archiso.conf` bytes live in `/var/lib/ry-install-iso/package-recovery/`: if an interrupted run leaves `/var/lib/pacman/db.lck` held, the snapshot remains on disk until the next unlocked run restores it.
+- **Conflict Isolation:** `pacman -Syu` names only missing `PKGS_ADD` and `EXPECTED_VULKAN_PKGS` packages so `IgnorePkg` and newer local builds hold. If a package conflict blocks the combined transaction, the hook upgrades the base system first and applies `--ask=4` (`ALPM_QUESTION_CONFLICT_PKG`) strictly to the missing profile targets before marking all 18 `PKGS_ADD` explicit and removing `PKGS_DEL` via `pacman -Rns`.
+- **Write-Once Baselines:** Slash-encoded backups cover `/boot/loader/loader.conf`, `/etc/kernel/cmdline`, `/etc/sdboot-manage.conf`, `/etc/mkinitcpio.conf` and `/etc/fstab` under `/var/lib/ry-install-iso/backups/` and `~/ry-install/backups/` (`.ry.orig` first pre-profile contents, `.ry.absent` marker for newly created files, `.ry.bak` prior revision). Combined logs reside at `/var/log/ry-install-post.log`.
 
-1. The live stage checks the mounted target, its ESP and the staged files before handing control to the chroot. The target UUID must agree with the installed root configuration.
-2. The chroot hook saves the pre-upgrade initramfs configuration, seeds `mkinitcpio.conf`, and requests a full package upgrade with the profile packages and missing RADV drivers. When a conflict requires a separate swap, the hook upgrades first and requests conflict replacement only for missing profile targets. It verifies the requested packages and marks the 18 additions explicit before removing installed conflicts.
-3. The hook installs the exact staged system files and generates the root-specific command line. It applies the ext4 options and configures persistent unit enablement and masks. The running live ISO has its own service manager. Kernel, user-session and service runtime effects become observable on the next target boot.
-4. Boot generation runs `mkinitcpio -P`, `sdboot-manage --esp-path=/boot gen`, and `bootctl --esp-path=/boot --no-variables --graceful update`. Calamares owns the firmware boot selection. The post-install check verifies that Linux entries reference nonempty kernel and initramfs files within the ESP. For entries generated for a target kernel, it checks the root selector and read-write mode. At least one normal target entry must exist, and each normal target entry must contain all 15 profile parameters. Other installed systems can keep their own root and options.
-5. The stage places the exact user configuration files under the selected home. It publishes boot and fstab recovery records into `~/ry-install/backups/`. The root-side records live under `/var/lib/ry-install-iso/backups/`.
+### Repository Files
 
-The Calamares stage has no overall deadline. Each package transaction has a two-hour timeout. At that point it receives SIGINT and has ten minutes to exit before a forced stop. If a transaction fails while the database is locked, the hook leaves the lock in place and retains the pre-upgrade files under `/var/lib/ry-install-iso/package-recovery/`. An unlocked retry can restore them.
-
-Recovery files use upstream's slash-encoded names. For example, `_etc_fstab.ry.orig` holds the first saved pre-profile contents and `_etc_fstab.ry.bak` the version preceding the latest change. An empty `.ry.absent` marker records a boot file that the hook created. An unchanged file needs no new backup. These records cover the four boot files and changes to fstab. They cannot undo partitioning or package transactions.
-
-### Bundle files
-
-| File | Purpose |
+| File | Role |
 |---|---|
-| `setup.fish` | Checks sources and host, stages the payload, prepares live packages and executable permissions, and patches the launcher |
-| `ry-calamares-register.sh` | Registers the module in the live Calamares configuration |
-| `shellprocess-ry-install.conf` | Passes Calamares' target root and account to the stage script |
-| `ry-install-stage.sh` | Copies to the mounted target, runs the chroot hook and installs user files |
-| `ry-install-post.sh` | Applies system files and packages and generates boot artifacts inside the target |
-| `README.md`, `CHANGELOG.txt`, `LICENSE` | Operator instructions, change history and MIT license |
+| `setup.fish` | Verifies upstream `7.312.0` scripts and host state, stages the 26-file payload via `env -C`, patches live packages/permissions/launcher and publishes `cachyos-custom-iso`. |
+| `ry-calamares-register.sh` | Idempotently registers `shellprocess@ry-install` immediately ahead of `umount` in `/etc/calamares/settings.conf`. |
+| `shellprocess-ry-install.conf` | Calamares `shellprocess` descriptor passing `"${ROOT}"` and `"${USER}"` with `dontChroot: true` and `timeout: 0`. |
+| `ry-install-stage.sh` | Live-environment stage validating mounts and digests, invoking the chroot hook and writing `0600` user configs and backups. |
+| `ry-install-post.sh` | Target chroot hook applying packages, system configs, `fstab` tuning, unit states, `mkinitcpio` and `sdboot-manage` BLS verification. |
+| `README.md`, `CHANGELOG.md`, `LICENSE` | Operator guide, [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) release history and MIT license. |
 
-## Profile contents
+## Profile Contents
 
-**18 managed destinations** comprise 15 system files and three user files. Setup stages 17 files. The hook generates `/etc/kernel/cmdline` for the target root filesystem. System files use `0644` where the filesystem records Unix permissions. On the FAT ESP, the mount options determine visible ownership and modes.
+**18 managed destinations** (`15` system files at `0644` where Unix modes apply + `3` user files at `0600`). `setup.fish` stages 17 static files; `ry-install-post.sh` generates `/etc/kernel/cmdline` for the canonical lowercase target root UUID.
 
-| Group | Paths |
+| Category | Managed Destinations |
 |---|---|
-| Boot | `/boot/loader/loader.conf`, `/etc/kernel/cmdline`, `/etc/sdboot-manage.conf`, `/etc/mkinitcpio.conf` |
-| systemd | `/etc/systemd/resolved.conf.d/99-cachyos-resolved.conf`, `/etc/systemd/logind.conf.d/99-cachyos-logind.conf`, `/etc/systemd/system/NetworkManager-dispatcher.service.d/logging.conf` |
-| Network and Bluetooth | `/etc/NetworkManager/conf.d/99-cachyos-nm.conf`, `/etc/iw-regdomain`, `/etc/bluetooth/main.conf`, `/etc/nftables.conf` |
-| Hardware and kernel | `/etc/default/cpupower-service.conf`, `/etc/sysctl.d/95-ry-overrides.conf`, `/etc/udev/rules.d/99-ry-perf.rules`, `/etc/modprobe.d/60-ry-modules.conf` |
-| User | `~/.config/environment.d/10-environment.conf`, `~/.config/MangoHud/MangoHud.conf`, `~/.config/wireplumber/wireplumber.conf.d/51-ry-bluez-roles.conf` |
+| Boot & initramfs | `/boot/loader/loader.conf`, `/etc/kernel/cmdline`, `/etc/sdboot-manage.conf`, `/etc/mkinitcpio.conf` |
+| systemd drop-ins | `/etc/systemd/resolved.conf.d/99-cachyos-resolved.conf`, `/etc/systemd/logind.conf.d/99-cachyos-logind.conf`, `/etc/systemd/system/NetworkManager-dispatcher.service.d/logging.conf` |
+| Network & Bluetooth | `/etc/NetworkManager/conf.d/99-cachyos-nm.conf`, `/etc/iw-regdomain`, `/etc/bluetooth/main.conf`, `/etc/nftables.conf` |
+| Hardware & kernel | `/etc/default/cpupower-service.conf`, `/etc/sysctl.d/95-ry-overrides.conf`, `/etc/udev/rules.d/99-ry-perf.rules`, `/etc/modprobe.d/60-ry-modules.conf` |
+| User session (`0600`) | `~/.config/environment.d/10-environment.conf`, `~/.config/MangoHud/MangoHud.conf`, `~/.config/wireplumber/wireplumber.conf.d/51-ry-bluez-roles.conf` |
 
-The target command line starts with `rw root=UUID=<target-root-uuid>` followed by the 15 tokens below, in this order and on one line. The staged `LINUX_OPTIONS` carries the same list of profile tokens. Version 21 of systemd-boot-manager reads the options from `sdboot-manage.conf`. Versions 22 and later read `/etc/kernel/cmdline`. The profile sets the wireless regulatory domain to `US`. [Upstream tuning notes](https://github.com/ryanmusante/ry-install/blob/72389257f3cfd604e6fa9fac1d21f36bb1002561/README.md#tuning-notes)
+Generated `/etc/kernel/cmdline` begins with `rw root=UUID=<target-root-uuid>` followed by the 15 profile parameters below on one line (duplicated in `LINUX_OPTIONS` inside `/etc/sdboot-manage.conf` so `systemd-boot-manager` v21 and v22–26+ both emit identical effective options without trailing overrides; wireless regulatory domain is `US`). See [upstream tuning notes](https://github.com/ryanmusante/ry-install/blob/82d7513c05cd9b9bd527f99461a3b078e2c1503b/README.md#tuning-notes).
 
 ```text
 amd_pstate=active btusb.enable_autosuspend=n fsck.mode=force fsck.repair=yes iommu=pt ipv6.disable=1 mt7925e.disable_aspm=1 nowatchdog nvme_core.default_ps_max_latency_us=0 pcie_aspm.policy=performance processor.max_cstate=1 quiet split_lock_detect=off usbcore.autosuspend=-1 zswap.enabled=0
 ```
 
-| Upstream declaration | Selection in 7.309.0 |
+| Upstream Declaration | Selection in `7.312.0` |
 |---|---|
 | `PKGS_ADD` (18) | `nvme-cli`, `cachyos-gaming-meta`, `cachyos-gaming-applications`, `cachyos-benchmarker`, `lib32-mesa`, `mkinitcpio-firmware`, `fd`, `sd`, `dust`, `procs`, `bottom`, `htop`, `lm_sensors`, `rtkit`, `realtime-privileges`, `pipewire-jack`, `nftables`, `pacman-contrib` |
 | `EXPECTED_VULKAN_PKGS` (2) | `vulkan-radeon`, `lib32-vulkan-radeon` |
@@ -197,11 +202,11 @@ amd_pstate=active btusb.enable_autosuspend=n fsck.mode=force fsck.repair=yes iom
 | `MASK` (11) | `ananicy-cpp.service`, `power-profiles-daemon.service`, `NetworkManager-wait-online.service`, `avahi-daemon.service`, `avahi-daemon.socket`, `ufw.service`, `sleep.target`, `suspend.target`, `hibernate.target`, `hybrid-sleep.target`, `suspend-then-hibernate.target` |
 | `EXPECTED_SERVICES` (5) | `fstrim.timer`, `NetworkManager.service`, `cpupower.service`, `nftables.service`, `bluetooth.service` |
 
-The ext4 policy sets `noatime,lazytime,commit=10` while preserving unrelated mount options. The profile expects `cpupower` and `bluez` for their respective services. A missing `iw` limits wireless runtime verification. Check actual package and unit state on the installed system. [Upstream profile requirements](https://github.com/ryanmusante/ry-install/blob/72389257f3cfd604e6fa9fac1d21f36bb1002561/README.md#requirements)
+`ext4` rows in `/etc/fstab` receive `noatime,lazytime,commit=10` while preserving unrelated mount flags. `cpupower` and `bluez` come from the base CachyOS selection; `iw` is optional for wireless runtime checks. See [upstream profile requirements](https://github.com/ryanmusante/ry-install/blob/82d7513c05cd9b9bd527f99461a3b078e2c1503b/README.md#requirements).
 
 ## Verification
 
-After rebooting into the installed system, log in to the desktop and run the following as your normal user. A cached sudo credential is required for privileged reads. `--verify` can prompt when stdin and stderr are terminals. `--check` always uses the existing credential and stays silent.
+After booting into the installed GTR9 Pro system, log in to the desktop as the installed user, cache `sudo`, and run the full verifier:
 
 ```fish
 /usr/local/bin/ry-install.fish --version
@@ -212,17 +217,17 @@ set verify_status $status
 printf 'verify=%s\n' $verify_status
 ```
 
-Both scripts should print `v7.309.0`. The full verifier compares all 18 managed files with its own generated bytes and reports static and runtime results. It checks the running kernel command line, boot entries, swap, nftables, device state, logind, resolved, connected Wi-Fi power saving where observable, and user-session settings. Under 7.309.0, enabled Bluetooth on a controller-less system can warn, and a wired-only connection can produce informational Wi-Fi rows. Review the final combined counts along with the exit code. [Verifier checks and exit codes](https://github.com/ryanmusante/ry-verify/blob/39caf4042bb16fd809f4f6ac4b010eb63b87f3b4/README.md#checks)
+Both binaries report `v7.312.0`. `ry-verify.fish --verify` regenerates all 18 managed files in memory and audits static byte parity, per-kernel BLS entries, live `/proc/cmdline`, swap, `nftables` ruleset validity, PCIe/NVMe/CPU/GPU device state, `logind`, `systemd-resolved`, Wi-Fi power-save and self-managed regulatory domain, and user-session environment. See upstream [verifier checks](https://github.com/ryanmusante/ry-verify/blob/b179ac7684b4d2e9bcb17cbf57a0a9ba9d2a9359/README.md#checks) and [exit codes](https://github.com/ryanmusante/ry-verify/blob/b179ac7684b4d2e9bcb17cbf57a0a9ba9d2a9359/README.md#exit-codes).
 
-| Verifier exit | Meaning |
+| Verifier Exit Code | Meaning |
 |---|---|
-| `0` | Successful full verification, including runs with warnings, or a clean silent check |
-| `1` | Full verification found a failure. Help or version output can also fail on a broken output stream. |
-| `2` | Invalid usage or a full verification invoked as root |
-| `3` | Preflight or an unresolved probe, including unavailable credentials. A valid `--check` invoked as root exits silently with this code. |
-| `10` | Silent check found drift. It compares the running kernel, so old boot parameters can produce drift before a reboot. |
+| `0` | Clean full verification (`PASS` or `PASS` with warnings) or clean silent `--check` probe. |
+| `1` | Full verification recorded one or more `FAIL` / `GEN_FAIL` items (or `-h`/`-v` hit a broken output stream). |
+| `2` | Invalid CLI usage or `--verify` invoked as `root`. |
+| `3` | Preflight failure or unresolved probe (such as uncached `sudo` in non-interactive mode, missing dependency, disabled `regex-easyesc`, failed preflight gate, unsupported CPU in `--check`, or `--check` invoked as `root`). |
+| `10` | Silent `--check` detected confirmed drift (including inactive `systemd-resolved.service`, stale/overridden kernel parameters before reboot, or modified managed files). |
 
-For a quick check on subsequent boots, capture the status before running another command.
+For silent drift probes on subsequent boots:
 
 ```fish
 sudo -v
@@ -233,18 +238,18 @@ printf 'check=%s\n' $check_status
 
 ## Troubleshooting
 
-| Symptom | Check |
+| Symptom | Resolution |
 |---|---|
-| Setup reports a version or checksum mismatch | Compare the two hashes against the release table. Check `RY_INSTALL_PATH` and `RY_VERIFY_PATH` for a different checkout or local edits. |
-| A host source is missing or the full verifier fails | Read the first failed section. Confirm the host's ESP is mounted at `/boot`, the logged-in account owns the user files, and the profile has been deployed and rebooted. |
-| Calamares does not show the profile step | In the live session, inspect `/usr/local/bin/calamares-online.sh`, the `shellprocess-ry-install.conf` module under `/etc/calamares/modules/`, and the instance and sequence entries in `/etc/calamares/settings.conf`. |
-| Target stage, packages or boot generation fail | Keep the live installer running. Read `var/log/ry-install-post.log` under the mounted **target root**, plus the live installer's `/home/liveuser/cachy-install.log`. Checks that run before the target log opens are visible in the Calamares output. Locate the first failing operation before rebooting. |
-| A user configuration has the wrong owner or mode | Check each of the three files in the target account. Each must be owned by that account with permissions `0600`. Verify after the account's desktop session has started. |
-| Silent check returns `3` | Cache sudo and run the verbose `--verify` from the same terminal. Its diagnostics distinguish privileges, unsupported CPUs, unavailable tools and other startup problems. |
-| Silent check returns `10` | Run the full verifier and compare the actual and expected values it reports. The live kernel options can change only after a reboot. |
-| A particular managed file needs repair | Use the upstream installer's `--install-file` with its absolute path. For example, `ry-install.fish --install-file /etc/nftables.conf` reapplies that file. Boot-critical files have additional checks and trigger the boot regeneration specified upstream. |
+| `setup.fish` reports version or SHA-256 mismatch | Compare `sha256sum` output against the [Source Revisions](#source-revisions) table and verify `RY_INSTALL_PATH` / `RY_VERIFY_PATH` do not point at an older checkout. |
+| `setup.fish` cannot inspect `/boot/loader/loader.conf` | Run `sudo -v` in the same terminal first so `setup.fish` can read the `0700` FAT ESP, and confirm `/boot` is mounted. |
+| Host `ry-verify.fish --verify` exits non-zero | Inspect the first `FAIL` section printed to `stderr`; confirm the profile was deployed with `ry-install.fish` and the host rebooted into the updated kernel command line. |
+| Calamares omits the GTR9 Pro profile step | In the live session, inspect `/usr/local/bin/calamares-online.sh`, `/etc/calamares/modules/shellprocess-ry-install.conf` and `shellprocess@ry-install` in `/etc/calamares/settings.conf`. |
+| Target stage, package upgrade or boot generation fails | Before rebooting the live ISO, inspect `<target-root>/var/log/ry-install-post.log` alongside `/home/liveuser/cachy-install.log` to locate the first failing command. |
+| User configuration fails permission check | Confirm all three `~/.config` files belong to the desktop user with mode `0600` and non-group/world-writable parent directories. |
+| Silent `--check` exits `3` or `10` | Run `sudo -v` followed by `/usr/local/bin/ry-verify.fish --verify` to view full per-check diagnostics (`10` indicates drift; kernel parameter changes require a reboot). |
+| Single managed file requires repair | Run `/usr/local/bin/ry-install.fish --install-file <absolute-path>` (for example `/etc/nftables.conf`); boot-critical targets automatically trigger initramfs and BLS regeneration. |
 
-To check the boot layout and the running profile on the installed system:
+Quick post-boot inspection commands:
 
 ```fish
 findmnt -n -o TARGET,SOURCE,FSTYPE,UUID,OPTIONS --mountpoint /
